@@ -15,7 +15,6 @@ import {
   Mic,
   Pencil,
   Play,
-  Repeat,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -30,7 +29,6 @@ import {
   buildWaveformPyramid,
   createDefaultStemMix,
   createSampleLessonDocument,
-  midiToNoteName,
   snapLoopRangeToBars,
   type Attempt,
   type Loop,
@@ -44,10 +42,7 @@ import {
   type WaveformPyramid,
 } from "@/core";
 import { BeatGridPanel } from "@/components/studio/BeatGridPanel";
-import {
-  FretboardPreview,
-  type FretboardMarker,
-} from "@/components/studio/FretboardPreview";
+import { LessonStudioPanel } from "@/components/lesson/LessonStudioPanel";
 import { StemMixerPanel } from "@/components/studio/StemMixerPanel";
 import { WaveformViewer } from "@/components/studio/WaveformViewer";
 import { decodeAudioArrayBuffer } from "@/lib/audio/audio-context";
@@ -180,20 +175,6 @@ export default function SongsAndLessonsPage() {
   const setActiveTempoMap = useTransportStore((s) => s.setActiveTempoMap);
 
   const sampleLesson = useMemo(() => createSampleLessonDocument(), []);
-  const fretboardMarkers: FretboardMarker[] = useMemo(
-    () =>
-      sampleLesson.notes.map((note) => ({
-        string: note.string as 1 | 2 | 3 | 4 | 5 | 6,
-        fret: note.fret,
-        label: note.leftFinger ? String(note.leftFinger) : String(note.fret),
-        role: note.techniques.includes("bend")
-          ? "bend"
-          : note.midiPitch % 12 === 2
-            ? "root"
-            : "chord_tone",
-      })),
-    [sampleLesson],
-  );
 
   // Keep DI armed badge synced with singleton manager
   useEffect(() => {
@@ -2047,140 +2028,11 @@ export default function SongsAndLessonsPage() {
         </div>
       </div>
 
-      {/* Validated Sample LessonDocument & Fretboard Inspector */}
-      <div className="flex flex-col gap-5 pt-2">
-        <FretboardPreview
-          title={sampleLesson.title}
-          subtitle={`Schema v${sampleLesson.version} · ${sampleLesson.tempoMap.bpmEstimate} BPM · ${sampleLesson.notes.length} timed notes with left/right fingering`}
-          markers={fretboardMarkers}
-          startFret={9}
-          endFret={18}
-        />
-
-        <div className="grid gap-5 lg:grid-cols-2">
-          <section
-            className="rounded-xl p-4"
-            style={{
-              backgroundColor: "var(--studio-surface)",
-              border: "1px solid var(--studio-border)",
-            }}
-          >
-            <h2 className="m-0 mb-3 text-sm font-semibold">
-              Sample lesson sections &amp; cues
-            </h2>
-            <ul className="m-0 flex list-none flex-col gap-2 p-0">
-              {sampleLesson.sections.map((section) => (
-                <li
-                  key={section.id}
-                  className="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5"
-                  style={{
-                    backgroundColor: "var(--studio-rail)",
-                    border: "1px solid var(--studio-border)",
-                  }}
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-medium">
-                      {section.name}
-                    </div>
-                    <div
-                      className="font-mono text-[11px] tabular-nums"
-                      style={{ color: "var(--studio-ink-muted)" }}
-                    >
-                      {formatTimecode(section.startTime)} to{" "}
-                      {formatTimecode(section.endTime)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleLoopSampleSection(section.startTime, section.endTime)
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium"
-                    style={{
-                      backgroundColor: "var(--studio-surface-hover)",
-                      border: "1px solid var(--studio-border-strong)",
-                      color: "var(--studio-ink)",
-                    }}
-                  >
-                    <Repeat aria-hidden="true" className="h-3 w-3" />
-                    <span>Loop section</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-
-          <section
-            className="rounded-xl p-4"
-            style={{
-              backgroundColor: "var(--studio-surface)",
-              border: "1px solid var(--studio-border)",
-            }}
-          >
-            <h2 className="m-0 mb-3 text-sm font-semibold">
-              Validated tab notes
-            </h2>
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr
-                    style={{
-                      borderBottom: "1px solid var(--studio-border)",
-                      color: "var(--studio-ink-muted)",
-                    }}
-                  >
-                    <th scope="col" className="py-2 pr-3 font-medium">
-                      Beat
-                    </th>
-                    <th scope="col" className="py-2 pr-3 font-medium">
-                      Str / Fret
-                    </th>
-                    <th scope="col" className="py-2 pr-3 font-medium">
-                      Pitch
-                    </th>
-                    <th scope="col" className="py-2 pr-3 font-medium">
-                      Fingering
-                    </th>
-                    <th scope="col" className="py-2 text-right font-medium">
-                      Conf
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sampleLesson.notes.map((note) => (
-                    <tr
-                      key={note.id}
-                      style={{ borderBottom: "1px solid var(--studio-border)" }}
-                    >
-                      <td className="py-2 pr-3 font-mono tabular-nums">
-                        {note.startBeat.toFixed(1)}
-                      </td>
-                      <td className="py-2 pr-3 font-mono tabular-nums">
-                        S{note.string} / F{note.fret}
-                      </td>
-                      <td className="py-2 pr-3 font-mono">
-                        {midiToNoteName(note.midiPitch)}
-                      </td>
-                      <td
-                        className="py-2 pr-3 font-mono"
-                        style={{ color: "var(--studio-ink-secondary)" }}
-                      >
-                        L:{note.leftFinger ?? "-"} R:{note.rightFinger ?? "-"}
-                      </td>
-                      <td
-                        className="py-2 text-right font-mono tabular-nums"
-                        style={{ color: "var(--studio-success)" }}
-                      >
-                        {Math.round(note.confidence * 100)}%
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-      </div>
+      {/* M4: Synced alphaTab Lesson Player, Custom 24-Fret Interactive Fretboard & Timing-Safe Tab Editor */}
+      <LessonStudioPanel
+        activeSong={activeSong}
+        activeSongTempoMap={tempoMap}
+      />
     </div>
   );
 }

@@ -17,6 +17,23 @@ const targets = [
   },
 ];
 
+async function syncAlphaTabFonts() {
+  const fontSrcDir = path.join(root, "node_modules/@coderline/alphatab/dist/font");
+  const fontDestDir = path.join(root, "public/alphatab/font");
+  if (!fs.existsSync(fontSrcDir)) {
+    return;
+  }
+  fs.mkdirSync(fontDestDir, { recursive: true });
+  for (const fileName of ["Bravura.woff2", "Bravura.woff", "Bravura.otf"]) {
+    const src = path.join(fontSrcDir, fileName);
+    const dest = path.join(fontDestDir, fileName);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, dest);
+    }
+  }
+  console.log(`Synced alphaTab fonts to ${path.relative(root, fontDestDir)}`);
+}
+
 async function run() {
   for (const target of targets) {
     if (!fs.existsSync(target.entry)) {
@@ -38,6 +55,7 @@ async function run() {
     });
     console.log(`Built ${path.relative(root, target.outfile)}`);
   }
+  await syncAlphaTabFonts();
 }
 
 run().catch((err) => {

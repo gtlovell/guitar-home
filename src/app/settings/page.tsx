@@ -168,7 +168,9 @@ export default function AudioAndSettingsPage() {
     if (firstDevice && selectedDeviceId === "default") {
       setSelectedDeviceId(firstDevice.deviceId);
       if (firstDevice.label) {
-        setProfileDeviceName(firstDevice.label);
+        setProfileDeviceName((prev) =>
+          prev === "USB Audio Interface (Dry DI)" ? firstDevice.label : prev,
+        );
       }
     }
   }, [selectedDeviceId]);

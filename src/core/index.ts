@@ -13,3 +13,4 @@ export * from "./audio/tempo-map";
 export * from "./audio/metronome-scheduler";
 export * from "./dsp";
 export * from "./analysis";
+export * from "./tab";

@@ -134,7 +134,13 @@ export async function DELETE(
   for (const stem of repository.stems.listBySong(id)) {
     await assetStore.delete(stem.file_path).catch(() => undefined);
   }
+  const lessonTabIds = repository.lessons
+    .listBySong(id)
+    .map((lesson) => lesson.tab_id);
   repository.songs.delete(id);
+  for (const tabId of lessonTabIds) {
+    repository.tabs.delete(tabId);
+  }
 
   return NextResponse.json({ deleted: true, id });
 }
