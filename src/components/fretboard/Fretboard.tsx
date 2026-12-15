@@ -49,7 +49,14 @@ export interface FretboardLivePitchOverlay {
 export interface FretboardNoteErrorMarker {
   string: number;
   fret: number;
-  status: "hit" | "sharp" | "flat" | "missed";
+  status:
+    | "hit"
+    | "sharp"
+    | "flat"
+    | "early"
+    | "late"
+    | "missed"
+    | "low_confidence";
   centsError?: number | null;
   timingOffsetMs?: number | null;
 }
@@ -847,15 +854,33 @@ export function Fretboard({
                   ? "var(--studio-success)"
                   : err.status === "missed"
                     ? "var(--studio-danger)"
-                    : "var(--studio-warning)";
+                    : err.status === "low_confidence"
+                      ? "var(--studio-ink-secondary)"
+                      : err.status === "early"
+                        ? "var(--studio-accent)"
+                        : "var(--studio-warning)";
               const tag =
                 err.status === "missed"
                   ? "×"
-                  : err.centsError !== null && err.centsError !== undefined
-                    ? `${err.centsError >= 0 ? "+" : ""}${Math.round(err.centsError)}c`
-                    : err.status === "hit"
-                      ? "✓"
-                      : "!";
+                  : err.status === "low_confidence"
+                    ? "~?"
+                    : err.centsError !== null && err.centsError !== undefined
+                      ? `${err.centsError >= 0 ? "+" : ""}${Math.round(err.centsError)}¢`
+                      : err.timingOffsetMs !== null && err.timingOffsetMs !== undefined
+                        ? `${err.timingOffsetMs >= 0 ? "+" : ""}${Math.round(err.timingOffsetMs)}ms`
+                        : err.status === "hit"
+                          ? "✓"
+                          : "!";
+              const secondaryTag =
+                err.status !== "missed" &&
+                err.status !== "low_confidence" &&
+                err.centsError !== null &&
+                err.centsError !== undefined &&
+                err.timingOffsetMs !== null &&
+                err.timingOffsetMs !== undefined &&
+                Math.abs(err.timingOffsetMs) > 10
+                  ? `${err.timingOffsetMs >= 0 ? "+" : ""}${Math.round(err.timingOffsetMs)}ms`
+                  : null;
               return (
                 <g
                   key={`err-${err.string}-${err.fret}-${idx}`}
@@ -865,22 +890,37 @@ export function Fretboard({
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={14}
+                    r={14.5}
                     fill="none"
                     stroke={color}
                     strokeWidth={2}
+                    strokeDasharray={
+                      err.status === "low_confidence" ? "3 2" : undefined
+                    }
                   />
-                  <text
-                    x={cx}
-                    y={cy + 21}
-                    textAnchor="middle"
-                    fontSize={8.5}
-                    fontWeight={700}
-                    fontFamily="var(--font-mono)"
-                    fill={color}
-                  >
-                    {tag}
-                  </text>
+                  <g transform={`translate(${cx}, ${cy + 21})`}>
+                    <rect
+                      x={secondaryTag ? -28 : -19}
+                      y={-7.5}
+                      width={secondaryTag ? 56 : 38}
+                      height={12}
+                      rx={3}
+                      fill="var(--studio-rail)"
+                      stroke={color}
+                      strokeWidth={0.9}
+                    />
+                    <text
+                      x={0}
+                      y={1.8}
+                      textAnchor="middle"
+                      fontSize={8}
+                      fontWeight={700}
+                      fontFamily="var(--font-mono)"
+                      fill={color}
+                    >
+                      {secondaryTag ? `${tag} ${secondaryTag}` : tag}
+                    </text>
+                  </g>
                 </g>
               );
             })}

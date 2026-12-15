@@ -200,6 +200,19 @@ progress.studio-progress::-moz-progress-bar {
   background-color: oklch(0 0 0 / 0.55);
 }
 
+/* Accessible tablist selected indicator (non-color underline via border pseudo-element) */
+[role="tab"].studio-tab {
+  position: relative;
+}
+
+[role="tab"].studio-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0.5rem 0;
+  border-block-end: 3px solid var(--studio-primary-text);
+  border-radius: 999px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

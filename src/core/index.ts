@@ -15,3 +15,4 @@ export * from "./dsp";
 export * from "./analysis";
 export * from "./tab";
 export * from "./transcription";
+export * from "./scoring";

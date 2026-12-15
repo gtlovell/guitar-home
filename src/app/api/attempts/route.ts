@@ -1,15 +1,112 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { AttemptSchema, TargetTypeSchema } from "@/core";
+import { z } from "zod";
+import {
+  AttemptSchema,
+  AttemptScoreSchema,
+  DrillSchema,
+  DrillTypeSchema,
+  NoteResultSchema,
+  SkillSnapshotSchema,
+  TargetTypeSchema,
+  buildSkillSnapshots,
+  type Attempt,
+  type AttemptScore,
+  type Drill,
+  type NoteResult,
+  type SkillSnapshot,
+} from "@/core";
 import { getServerStorage } from "@/server/storage/sqlite-adapter";
 import { getServerAssetStore } from "@/server/storage/assets";
 
 export const dynamic = "force-dynamic";
 
+const JsonAttemptPayloadSchema = z.object({
+  id: z.string().min(1).optional(),
+  session_id: z.string().min(1).optional(),
+  target_type: TargetTypeSchema,
+  target_id: z.string().min(1),
+  tempo: z.number().finite().positive().default(108),
+  speed: z.number().finite().min(0.25).max(1.0).default(1.0),
+  recording_path: z.string().nullable().optional(),
+  drill: z
+    .object({
+      id: z.string().min(1).optional(),
+      type: DrillTypeSchema,
+      settings_json: z.record(z.string(), z.unknown()),
+    })
+    .optional(),
+  score: AttemptScoreSchema.omit({ attempt_id: true }).optional(),
+  note_results: z
+    .array(
+      NoteResultSchema.omit({ id: true, attempt_id: true }).extend({
+        id: z.string().min(1).optional(),
+      }),
+    )
+    .optional(),
+  session_notes: z.string().nullable().optional(),
+  plan_json: z.record(z.string(), z.unknown()).optional(),
+});
+
+function ensurePracticeSession(
+  repository: Awaited<ReturnType<typeof getServerStorage>>["repository"],
+  requestedSessionId: string | undefined,
+  source: string,
+  planExtra?: Record<string, unknown>,
+  notes?: string | null,
+): string {
+  if (requestedSessionId && repository.practiceSessions.getById(requestedSessionId)) {
+    return requestedSessionId;
+  }
+  const existingSessions = repository.practiceSessions.list();
+  const openSession = existingSessions.find((s) => s.ended_at === null);
+  if (openSession) {
+    return openSession.id;
+  }
+  const createdSession = repository.practiceSessions.create({
+    id: `session-${crypto.randomUUID()}`,
+    started_at: new Date().toISOString(),
+    ended_at: null,
+    plan_json: { source, ...(planExtra ?? {}) },
+    notes: notes ?? null,
+  });
+  return createdSession.id;
+}
+
+function enrichAttempts(
+  repository: Awaited<ReturnType<typeof getServerStorage>>["repository"],
+  attempts: readonly Attempt[],
+) {
+  const drillsById = new Map<string, Drill>();
+  for (const d of repository.drills.list()) {
+    drillsById.set(d.id, d);
+  }
+
+  return attempts.map((attempt) => {
+    const score = repository.attemptScores.getByAttemptId(attempt.id);
+    const noteResults = repository.noteResults.listByAttempt(attempt.id);
+    const drill =
+      attempt.target_type === "drill"
+        ? drillsById.get(attempt.target_id) ?? null
+        : null;
+    return {
+      ...attempt,
+      score,
+      noteResults,
+      drill,
+    };
+  });
+}
+
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const targetTypeRaw = searchParams.get("targetType");
   const targetId = searchParams.get("targetId");
+  const limitParam = Number(searchParams.get("limit") ?? 50);
+  const limit = Number.isFinite(limitParam)
+    ? Math.max(1, Math.min(200, Math.round(limitParam)))
+    : 50;
+
   const { repository } = await getServerStorage();
 
   if (targetTypeRaw && targetId) {
@@ -20,10 +117,14 @@ export async function GET(request: Request) {
         { status: 400 },
       );
     }
-    const attempts = repository.attempts.listByTarget(parsedType.data, targetId);
+    const attempts = repository.attempts
+      .listByTarget(parsedType.data, targetId)
+      .slice(0, limit);
     const assetStore = getServerAssetStore();
+    const baseEnriched = enrichAttempts(repository, attempts);
+
     const enriched = await Promise.all(
-      attempts.map(async (attempt) => {
+      baseEnriched.map(async (attempt) => {
         let startOffsetSeconds = 0;
         let calibratedLatencyMs = 0;
         let sampleRate = 48000;
@@ -46,14 +147,156 @@ export async function GET(request: Request) {
     return NextResponse.json({ attempts: enriched });
   }
 
-  // Fallback: list latest practice session's attempts
+  // List across sessions, optionally filtered by targetType (e.g. ?targetType=drill)
+  let parsedFilterType: Attempt["target_type"] | null = null;
+  if (targetTypeRaw) {
+    const parsedType = TargetTypeSchema.safeParse(targetTypeRaw);
+    if (!parsedType.success) {
+      return NextResponse.json(
+        { error: "Invalid targetType query parameter" },
+        { status: 400 },
+      );
+    }
+    parsedFilterType = parsedType.data;
+  }
+
   const sessions = repository.practiceSessions.list();
-  const attempts = sessions.flatMap((s) => repository.attempts.listBySession(s.id));
-  return NextResponse.json({ attempts });
+  const allAttempts = sessions
+    .flatMap((s) => repository.attempts.listBySession(s.id))
+    .filter((a) => (parsedFilterType ? a.target_type === parsedFilterType : true))
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, limit);
+
+  return NextResponse.json({
+    attempts: enrichAttempts(repository, allAttempts),
+  });
 }
 
 export async function POST(request: Request) {
   try {
+    const contentType = request.headers.get("content-type") ?? "";
+    const { adapter, repository } = await getServerStorage();
+
+    // Branch A: Structured JSON scored attempt persistence (drills & scored lesson takes)
+    if (contentType.includes("application/json")) {
+      const rawBody: unknown = await request.json();
+      const parsed = JsonAttemptPayloadSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return NextResponse.json(
+          {
+            error:
+              parsed.error.issues[0]?.message ??
+              "Invalid scored attempt payload",
+          },
+          { status: 400 },
+        );
+      }
+
+      const payload = parsed.data;
+      const attemptId = payload.id ?? `attempt-${crypto.randomUUID()}`;
+      const nowIso = new Date().toISOString();
+      const todayDate = nowIso.slice(0, 10);
+
+      const persisted = adapter.transaction(() => {
+        const sessionId = ensurePracticeSession(
+          repository,
+          payload.session_id,
+          payload.target_type === "drill" ? "m6-technique-drills" : "m6-scored-take",
+          payload.plan_json,
+          payload.session_notes,
+        );
+
+        let persistedDrill: Drill | null = null;
+        if (payload.drill) {
+          const drillObj = DrillSchema.parse({
+            id: payload.drill.id ?? payload.target_id,
+            type: payload.drill.type,
+            settings_json: payload.drill.settings_json,
+          });
+          if (repository.drills.getById(drillObj.id)) {
+            persistedDrill = repository.drills.update(drillObj);
+          } else {
+            persistedDrill = repository.drills.create(drillObj);
+          }
+        }
+
+        const attempt = repository.attempts.create(
+          AttemptSchema.parse({
+            id: attemptId,
+            session_id: sessionId,
+            target_type: payload.target_type,
+            target_id: payload.target_id,
+            tempo: payload.tempo,
+            speed: payload.speed,
+            recording_path: payload.recording_path ?? null,
+            created_at: nowIso,
+          }),
+        );
+
+        const createdNoteResults: NoteResult[] = [];
+        if (payload.note_results && payload.note_results.length > 0) {
+          for (let i = 0; i < payload.note_results.length; i += 1) {
+            const nrInput = payload.note_results[i]!;
+            const createdNr = repository.noteResults.create(
+              NoteResultSchema.parse({
+                ...nrInput,
+                id: nrInput.id ?? `${attemptId}-nr-${i + 1}`,
+                attempt_id: attemptId,
+              }),
+            );
+            createdNoteResults.push(createdNr);
+          }
+        }
+
+        let createdScore: AttemptScore | null = null;
+        const createdSnapshots: SkillSnapshot[] = [];
+
+        if (payload.score) {
+          createdScore = repository.attemptScores.create(
+            AttemptScoreSchema.parse({
+              ...payload.score,
+              attempt_id: attemptId,
+            }),
+          );
+
+          const snapPoints = buildSkillSnapshots(createdScore);
+          for (const pt of snapPoints) {
+            const snap = repository.skillSnapshots.create(
+              SkillSnapshotSchema.parse({
+                id: `snap-${crypto.randomUUID()}`,
+                date: todayDate,
+                skill: pt.skill,
+                value: pt.value,
+              }),
+            );
+            createdSnapshots.push(snap);
+          }
+        }
+
+        return {
+          attempt,
+          drill: persistedDrill,
+          score: createdScore,
+          noteResults: createdNoteResults,
+          skillSnapshots: createdSnapshots,
+        };
+      });
+
+      return NextResponse.json(
+        {
+          attempt: {
+            ...persisted.attempt,
+            score: persisted.score,
+            noteResults: persisted.noteResults,
+            drill: persisted.drill,
+          },
+          skillSnapshots: persisted.skillSnapshots,
+        },
+        { status: 201 },
+      );
+    }
+
+    // Branch B: Multipart WAV upload (M1 dry-DI take recording + optional M6 scoring fields)
     const formData = await request.formData();
     const file = formData.get("file");
     if (!(file instanceof File)) {
@@ -86,26 +329,7 @@ export async function POST(request: Request) {
     const startOffsetSeconds = Number(formData.get("start_offset_seconds") ?? 0);
     const calibratedLatencyMs = Number(formData.get("calibrated_latency_ms") ?? 0);
     const sampleRate = Number(formData.get("sample_rate") ?? 48000);
-    let sessionId = String(formData.get("session_id") ?? "").trim();
-
-    const { repository } = await getServerStorage();
-    if (!sessionId || !repository.practiceSessions.getById(sessionId)) {
-      // Reuse most recent open session or create a new practice session
-      const existingSessions = repository.practiceSessions.list();
-      const openSession = existingSessions.find((s) => s.ended_at === null);
-      if (openSession) {
-        sessionId = openSession.id;
-      } else {
-        const createdSession = repository.practiceSessions.create({
-          id: `session-${crypto.randomUUID()}`,
-          started_at: new Date().toISOString(),
-          ended_at: null,
-          plan_json: { source: "m1-di-recording" },
-          notes: null,
-        });
-        sessionId = createdSession.id;
-      }
-    }
+    const requestedSessionId = String(formData.get("session_id") ?? "").trim() || undefined;
 
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (bytes.byteLength === 0) {
@@ -136,46 +360,111 @@ export async function POST(request: Request) {
       },
     });
 
-    const parsed = AttemptSchema.safeParse({
-      id: attemptId,
-      session_id: sessionId,
-      target_type: targetTypeParsed.data,
-      target_id: targetId,
-      tempo: Number.isFinite(tempo) && tempo > 0 ? tempo : 108,
-      speed: Number.isFinite(speed)
-        ? Math.max(0.25, Math.min(1.0, speed))
-        : 1.0,
-      recording_path: recordingPath,
-      created_at: new Date().toISOString(),
-    });
+    const rawScoreJson = formData.get("score_json");
+    const rawNoteResultsJson = formData.get("note_results_json");
+    const rawDrillJson = formData.get("drill_json");
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.slice(0, 10);
 
-    if (!parsed.success) {
-      await assetStore.delete(recordingPath).catch(() => undefined);
+    try {
+      const persisted = adapter.transaction(() => {
+        const sessionId = ensurePracticeSession(
+          repository,
+          requestedSessionId,
+          targetTypeParsed.data === "drill" ? "m6-di-drill" : "m1-di-recording",
+        );
+
+        let persistedDrill: Drill | null = null;
+        if (typeof rawDrillJson === "string" && rawDrillJson.trim()) {
+          const dParsed = DrillSchema.parse(JSON.parse(rawDrillJson));
+          persistedDrill = repository.drills.getById(dParsed.id)
+            ? repository.drills.update(dParsed)
+            : repository.drills.create(dParsed);
+        }
+
+        const created = repository.attempts.create(
+          AttemptSchema.parse({
+            id: attemptId,
+            session_id: sessionId,
+            target_type: targetTypeParsed.data,
+            target_id: targetId,
+            tempo: Number.isFinite(tempo) && tempo > 0 ? tempo : 108,
+            speed: Number.isFinite(speed)
+              ? Math.max(0.25, Math.min(1.0, speed))
+              : 1.0,
+            recording_path: recordingPath,
+            created_at: nowIso,
+          }),
+        );
+
+        const createdNoteResults: NoteResult[] = [];
+        if (typeof rawNoteResultsJson === "string" && rawNoteResultsJson.trim()) {
+          const list = JSON.parse(rawNoteResultsJson) as Array<Record<string, unknown>>;
+          for (let i = 0; i < list.length; i += 1) {
+            const nr = repository.noteResults.create(
+              NoteResultSchema.parse({
+                ...list[i],
+                id: (list[i]?.id as string | undefined) ?? `${attemptId}-nr-${i + 1}`,
+                attempt_id: attemptId,
+              }),
+            );
+            createdNoteResults.push(nr);
+          }
+        }
+
+        let createdScore: AttemptScore | null = null;
+        if (typeof rawScoreJson === "string" && rawScoreJson.trim()) {
+          createdScore = repository.attemptScores.create(
+            AttemptScoreSchema.parse({
+              ...(JSON.parse(rawScoreJson) as Record<string, unknown>),
+              attempt_id: attemptId,
+            }),
+          );
+          for (const pt of buildSkillSnapshots(createdScore)) {
+            repository.skillSnapshots.create(
+              SkillSnapshotSchema.parse({
+                id: `snap-${crypto.randomUUID()}`,
+                date: todayDate,
+                skill: pt.skill,
+                value: pt.value,
+              }),
+            );
+          }
+        }
+
+        return {
+          attempt: created,
+          score: createdScore,
+          noteResults: createdNoteResults,
+          drill: persistedDrill,
+        };
+      });
+
       return NextResponse.json(
-        { error: parsed.error.issues[0]?.message ?? "Invalid attempt payload" },
-        { status: 400 },
-      );
-    }
-
-    const created = repository.attempts.create(parsed.data);
-    return NextResponse.json(
-      {
-        attempt: {
-          ...created,
-          startOffsetSeconds: Number.isFinite(startOffsetSeconds)
-            ? startOffsetSeconds
-            : 0,
-          calibratedLatencyMs: Number.isFinite(calibratedLatencyMs)
-            ? calibratedLatencyMs
-            : 0,
-          sampleRate:
-            Number.isFinite(sampleRate) && sampleRate > 0
-              ? Math.round(sampleRate)
-              : 48000,
+        {
+          attempt: {
+            ...persisted.attempt,
+            score: persisted.score,
+            noteResults: persisted.noteResults,
+            drill: persisted.drill,
+            startOffsetSeconds: Number.isFinite(startOffsetSeconds)
+              ? startOffsetSeconds
+              : 0,
+            calibratedLatencyMs: Number.isFinite(calibratedLatencyMs)
+              ? calibratedLatencyMs
+              : 0,
+            sampleRate:
+              Number.isFinite(sampleRate) && sampleRate > 0
+                ? Math.round(sampleRate)
+                : 48000,
+          },
         },
-      },
-      { status: 201 },
-    );
+        { status: 201 },
+      );
+    } catch (err) {
+      await assetStore.delete(recordingPath).catch(() => undefined);
+      throw err;
+    }
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Failed to save recorded take";

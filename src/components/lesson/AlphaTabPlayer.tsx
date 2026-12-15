@@ -13,6 +13,7 @@ import {
   lessonToAlphaTex,
   timeSecondsToBeat,
   type AlphaTexBarMeta,
+  type EvaluatedNoteResult,
   type LessonDocument,
 } from "@/core";
 import {
@@ -33,6 +34,7 @@ interface RenderedBarRect {
 export interface AlphaTabPlayerProps {
   lesson: LessonDocument;
   selectedNoteId?: string | null;
+  noteFeedback?: readonly EvaluatedNoteResult[];
   onSelectNote?: (noteId: string) => void;
   onSelectBar?: (barNumber: number) => void;
   onSeekToTime?: (seconds: number) => void;
@@ -83,6 +85,7 @@ function playPluckedPreviewTone(midiPitch: number, durationSec: number): void {
 export function AlphaTabPlayer({
   lesson,
   selectedNoteId = null,
+  noteFeedback = [],
   onSelectNote,
   onSelectBar,
   onSeekToTime,
@@ -780,6 +783,78 @@ export function AlphaTabPlayer({
                   B{marker.bar} · S{marker.string}/F{marker.fret}
                 </span>
                 <span>({Math.round(marker.confidence * 100)}%)</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {/* M6 Note-Level Take Error Badges Overlay Strip */}
+      {noteFeedback.length > 0 ? (
+        <div
+          data-testid="tab-note-feedback-overlay"
+          className="flex flex-wrap items-center gap-1.5 rounded-lg px-3 py-2 text-xs"
+          style={{
+            backgroundColor: "var(--studio-rail)",
+            border: "1px solid var(--studio-border-strong)",
+          }}
+        >
+          <span
+            className="mr-1 text-[11px] font-semibold"
+            style={{ color: "var(--studio-ink)" }}
+          >
+            Note Feedback ({noteFeedback.length}):
+          </span>
+          {noteFeedback.map((fb) => {
+            const color =
+              fb.status === "hit"
+                ? "var(--studio-success)"
+                : fb.status === "missed"
+                  ? "var(--studio-danger)"
+                  : fb.status === "low_confidence"
+                    ? "var(--studio-ink-secondary)"
+                    : fb.status === "early"
+                      ? "var(--studio-accent)"
+                      : "var(--studio-warning)";
+            const centsStr =
+              fb.noteResult.cents_error !== null
+                ? `${fb.noteResult.cents_error >= 0 ? "+" : ""}${Math.round(fb.noteResult.cents_error)}¢`
+                : null;
+            const msStr =
+              fb.noteResult.onset_offset_ms !== null
+                ? `${fb.noteResult.onset_offset_ms >= 0 ? "+" : ""}${Math.round(fb.noteResult.onset_offset_ms)}ms`
+                : null;
+            const badgeDetail =
+              fb.status === "missed"
+                ? "Missed"
+                : fb.status === "low_confidence"
+                  ? "Low Conf"
+                  : [centsStr, msStr].filter(Boolean).join(" · ") || "✓";
+            const expectedId = fb.noteResult.expected_note_id;
+
+            return (
+              <button
+                key={fb.noteResult.id}
+                type="button"
+                data-testid={`tab-feedback-badge-${expectedId ?? fb.noteResult.id}`}
+                onClick={() => {
+                  const barIdx = Math.max(0, (fb.bar ?? 1) - 1);
+                  const barMeta = conversion.bars[barIdx];
+                  if (barMeta) seek(barMeta.startTime);
+                  if (expectedId) onSelectNote?.(expectedId);
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] tabular-nums"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: `1px solid ${color}`,
+                  color,
+                }}
+              >
+                <span>
+                  {fb.bar ? `B${fb.bar} ` : ""}
+                  {fb.expectedNoteName}
+                </span>
+                <span>({badgeDetail})</span>
               </button>
             );
           })}
