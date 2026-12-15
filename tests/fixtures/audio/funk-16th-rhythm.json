@@ -1,0 +1,21 @@
+{
+  "id": "funk-16th-rhythm",
+  "scenario": "rhythm_onsets",
+  "groove": "funk_16th",
+  "bpm": 108,
+  "source": "synthetic",
+  "sampleRate": 44100,
+  "toleranceOnsetMs": 10,
+  "onsetsSec": [
+    0.1,
+    0.2389,
+    0.3778,
+    0.6556,
+    0.9333,
+    1.0722,
+    1.2111,
+    1.4889,
+    1.7667,
+    2.0444
+  ]
+}

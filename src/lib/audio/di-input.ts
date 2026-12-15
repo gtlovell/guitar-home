@@ -1,11 +1,16 @@
 "use client";
 
 import {
+  DEFAULT_NOISE_GATE_DB,
+  RealtimeDiDetector,
   alignRecordingToBacking,
   detectClickLatencyOffsetMs,
   encodeMonoWavPcm16,
   generateCalibrationClickTrain,
+  linearToDbfs,
   splitRoundTripLatency,
+  synthesizeGuitarDiClip,
+  type DetectionTelemetryFrame,
   type LatencyCalibrationMeasurement,
   type SplitLatencyProfile,
 } from "@/core";
@@ -52,71 +57,18 @@ export interface CalibrationWizardResult {
   browserOutputLatencyMs: number;
 }
 
-const DI_WORKLET_PROCESSOR_NAME = "guitar-home-di-capture";
-
-const DI_WORKLET_SOURCE = `
-class GuitarHomeDiCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this._recording = false;
-    this._meterCounter = 0;
-    this._peakAcc = 0;
-    this._sumSqAcc = 0;
-    this._sampleCount = 0;
-    this._clipping = false;
-
-    this.port.onmessage = (event) => {
-      const msg = event.data;
-      if (msg && msg.type === "set-recording") {
-        this._recording = Boolean(msg.recording);
-      }
-    };
-  }
-
-  process(inputs) {
-    const input = inputs[0];
-    if (!input || !input[0]) return true;
-    const ch = input[0];
-
-    for (let i = 0; i < ch.length; i += 1) {
-      const s = ch[i];
-      const abs = Math.abs(s);
-      if (abs > this._peakAcc) this._peakAcc = abs;
-      if (abs >= 0.985) this._clipping = true;
-      this._sumSqAcc += s * s;
-      this._sampleCount += 1;
-    }
-
-    if (this._recording) {
-      const copy = new Float32Array(ch.length);
-      copy.set(ch);
-      this.port.postMessage({ type: "pcm", samples: copy }, [copy.buffer]);
-    }
-
-    this._meterCounter += 1;
-    // Post meter update roughly every ~32ms (12 render quanta @ 48kHz)
-    if (this._meterCounter >= 12) {
-      const rms = Math.sqrt(this._sumSqAcc / Math.max(1, this._sampleCount));
-      this.port.postMessage({
-        type: "meter",
-        rms,
-        peak: this._peakAcc,
-        clipping: this._clipping,
-      });
-      this._meterCounter = 0;
-      this._peakAcc = 0;
-      this._sumSqAcc = 0;
-      this._sampleCount = 0;
-      this._clipping = false;
-    }
-
-    return true;
-  }
+export interface NoiseGateCalibrationResult {
+  mode: "hardware" | "simulated";
+  measuredFloorDb: number;
+  peakFloorDb: number;
+  recommendedGateDb: number;
+  sampleCount: number;
 }
-registerProcessor("${DI_WORKLET_PROCESSOR_NAME}", GuitarHomeDiCaptureProcessor);
-`;
 
-function linearToDb(linear: number): number {
+const DI_DETECTION_WORKLET_URL = "/worklets/di-detection-processor.js";
+const DI_DETECTION_PROCESSOR_NAME = "guitar-home-di-detection";
+
+function linearToMeterDb(linear: number): number {
   if (linear <= 1e-5) return -60;
   return Math.max(-60, Math.min(0, 20 * Math.log10(linear)));
 }
@@ -137,7 +89,9 @@ function concatFloat32Arrays(chunks: readonly Float32Array[]): Float32Array {
  * Manages USB audio interface dry-DI enumeration, raw unprocessed capture
  * (echoCancellation/noiseSuppression/autoGainControl all disabled),
  * mono channel selection (Ch 1-4), live metering + clipping detection,
- * optional direct monitoring, synchronized WAV take recording, and loopback latency calibration.
+ * real-time MPM pitch & spectral-flux onset detection AudioWorklet,
+ * noise-gate calibration, optional direct monitoring, synchronized WAV take
+ * recording, and loopback latency calibration.
  */
 export class DryDiInputManager {
   private stream: MediaStream | null = null;
@@ -153,7 +107,12 @@ export class DryDiInputManager {
   private activeChannel = 0; // 0-indexed (UI shows 1..4)
   private inputGainLinear = 1.0;
   private directMonitorEnabled = false;
+  private noiseGateDb = DEFAULT_NOISE_GATE_DB;
+  private latencyCompensationMs = 0;
+
   private meterListeners = new Set<(reading: DiMeterReading) => void>();
+  private telemetryListeners = new Set<(frame: DetectionTelemetryFrame) => void>();
+  private lastTelemetry: DetectionTelemetryFrame | null = null;
 
   private isRecording = false;
   private recordedChunks: Float32Array[] = [];
@@ -171,6 +130,36 @@ export class DryDiInputManager {
     return this.activeDeviceId;
   }
 
+  public getNoiseGateDb(): number {
+    return this.noiseGateDb;
+  }
+
+  public setNoiseGateDb(db: number): void {
+    if (!Number.isFinite(db)) return;
+    this.noiseGateDb = Math.max(-75, Math.min(-18, Number(db.toFixed(1))));
+    this.captureWorkletNode?.port.postMessage({
+      type: "set-noise-gate",
+      noiseGateDb: this.noiseGateDb,
+    });
+  }
+
+  public getLatencyCompensationMs(): number {
+    return this.latencyCompensationMs;
+  }
+
+  public setLatencyCompensationMs(ms: number): void {
+    if (!Number.isFinite(ms)) return;
+    this.latencyCompensationMs = Math.max(0, ms);
+    this.captureWorkletNode?.port.postMessage({
+      type: "set-latency-ms",
+      latencyMs: this.latencyCompensationMs,
+    });
+  }
+
+  public getLastTelemetry(): DetectionTelemetryFrame | null {
+    return this.lastTelemetry;
+  }
+
   public subscribeMeter(listener: (reading: DiMeterReading) => void): () => void {
     this.meterListeners.add(listener);
     return () => {
@@ -178,9 +167,25 @@ export class DryDiInputManager {
     };
   }
 
+  public subscribeTelemetry(
+    listener: (frame: DetectionTelemetryFrame) => void,
+  ): () => void {
+    this.telemetryListeners.add(listener);
+    return () => {
+      this.telemetryListeners.delete(listener);
+    };
+  }
+
   private emitMeter(reading: DiMeterReading): void {
     for (const listener of this.meterListeners) {
       listener(reading);
+    }
+  }
+
+  private emitTelemetry(frame: DetectionTelemetryFrame): void {
+    this.lastTelemetry = frame;
+    for (const listener of this.telemetryListeners) {
+      listener(frame);
     }
   }
 
@@ -195,7 +200,10 @@ export class DryDiInputManager {
       return [];
     }
 
-    if (requestPermission && typeof navigator.mediaDevices.getUserMedia === "function") {
+    if (
+      requestPermission &&
+      typeof navigator.mediaDevices.getUserMedia === "function"
+    ) {
       try {
         const tempStream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -225,13 +233,17 @@ export class DryDiInputManager {
     channel?: number;
     gain?: number;
     directMonitor?: boolean;
+    noiseGateDb?: number;
+    latencyCompensationMs?: number;
   }): Promise<DiTrackConstraintStatus> {
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== "function"
     ) {
-      throw new Error("Browser audio input capture (getUserMedia) is unavailable");
+      throw new Error(
+        "Browser audio input capture (getUserMedia) is unavailable",
+      );
     }
 
     this.disarmInput();
@@ -246,6 +258,12 @@ export class DryDiInputManager {
     this.activeDeviceId = options.deviceId ?? "";
     this.inputGainLinear = Math.max(0, Math.min(4, options.gain ?? 1));
     this.directMonitorEnabled = Boolean(options.directMonitor);
+    if (options.noiseGateDb !== undefined) {
+      this.noiseGateDb = Math.max(-75, Math.min(-18, options.noiseGateDb));
+    }
+    if (options.latencyCompensationMs !== undefined) {
+      this.latencyCompensationMs = Math.max(0, options.latencyCompensationMs);
+    }
 
     const constraints: MediaTrackConstraints = {
       echoCancellation: false,
@@ -301,34 +319,35 @@ export class DryDiInputManager {
     }
 
     if (!this.workletRegisteredContexts.has(ctx)) {
-      const blob = new Blob([DI_WORKLET_SOURCE], { type: "text/javascript" });
-      const url = URL.createObjectURL(blob);
-      try {
-        await ctx.audioWorklet.addModule(url);
-        this.workletRegisteredContexts.add(ctx);
-      } finally {
-        URL.revokeObjectURL(url);
-      }
+      await ctx.audioWorklet.addModule(DI_DETECTION_WORKLET_URL);
+      this.workletRegisteredContexts.add(ctx);
     }
 
-    const worklet = new AudioWorkletNode(ctx, DI_WORKLET_PROCESSOR_NAME, {
+    const worklet = new AudioWorkletNode(ctx, DI_DETECTION_PROCESSOR_NAME, {
       numberOfInputs: 1,
       numberOfOutputs: 1,
       channelCount: 1,
       channelCountMode: "explicit",
+      processorOptions: {
+        noiseGateDb: this.noiseGateDb,
+        latencyCompensationMs: this.latencyCompensationMs,
+      },
     });
 
     worklet.port.onmessage = (event: MessageEvent) => {
       const data = event.data as
         | { type: "meter"; rms: number; peak: number; clipping: boolean }
-        | { type: "pcm"; samples: Float32Array };
+        | { type: "pcm"; samples: Float32Array }
+        | { type: "telemetry"; frame: DetectionTelemetryFrame };
       if (!data) return;
       if (data.type === "meter") {
         this.emitMeter({
-          rmsDb: Number(linearToDb(data.rms).toFixed(1)),
-          peakDb: Number(linearToDb(data.peak).toFixed(1)),
+          rmsDb: Number(linearToMeterDb(data.rms).toFixed(1)),
+          peakDb: Number(linearToMeterDb(data.peak).toFixed(1)),
           clipping: data.clipping,
         });
+      } else if (data.type === "telemetry") {
+        this.emitTelemetry(data.frame);
       } else if (data.type === "pcm" && this.isRecording) {
         this.recordedChunks.push(data.samples);
       }
@@ -472,11 +491,185 @@ export class DryDiInputManager {
   }
 
   /**
+   * Measures ambient room hum / pickup buzz over a short quiet window and computes
+   * a recommended noise-gate threshold (+6 dB headroom above the 90th-percentile floor).
+   */
+  public async calibrateNoiseFloor(options: {
+    mode: "hardware" | "simulated";
+    durationMs?: number;
+  }): Promise<NoiseGateCalibrationResult> {
+    const durationMs = options.durationMs ?? 1200;
+
+    if (options.mode === "hardware") {
+      if (!this.isArmed()) {
+        throw new Error(
+          "Arm your USB audio interface input first before measuring ambient noise floor.",
+        );
+      }
+
+      const readings: number[] = [];
+      const peaks: number[] = [];
+      const unsub = this.subscribeMeter((r) => {
+        readings.push(r.rmsDb);
+        peaks.push(r.peakDb);
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, durationMs));
+      unsub();
+
+      if (readings.length === 0) {
+        return {
+          mode: "hardware",
+          measuredFloorDb: -60,
+          peakFloorDb: -56,
+          recommendedGateDb: -52,
+          sampleCount: 0,
+        };
+      }
+
+      const sorted = [...readings].sort((a, b) => a - b);
+      const p90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))] ?? -60;
+      const peakFloorDb = Math.max(...peaks);
+      const recommendedGateDb = Math.max(
+        -70,
+        Math.min(-24, Math.ceil(p90 + 6)),
+      );
+
+      return {
+        mode: "hardware",
+        measuredFloorDb: Number(p90.toFixed(1)),
+        peakFloorDb: Number(peakFloorDb.toFixed(1)),
+        recommendedGateDb,
+        sampleCount: readings.length,
+      };
+    }
+
+    // Deterministic simulated pickup hum + room noise floor verification (~-58 dBFS)
+    const sampleRate = 48000;
+    const totalSamples = Math.round(sampleRate * 0.5);
+    const frameSize = 1024;
+    const frameRmsValues: number[] = [];
+    let maxPeak = 0;
+
+    for (let start = 0; start + frameSize <= totalSamples; start += frameSize) {
+      let sumSq = 0;
+      for (let i = 0; i < frameSize; i += 1) {
+        const t = (start + i) / sampleRate;
+        // 60 Hz mains hum + 180 Hz odd harmonic + subtle pickup hiss
+        const hum =
+          0.0014 * Math.sin(2 * Math.PI * 60 * t) +
+          0.0005 * Math.sin(2 * Math.PI * 180 * t) +
+          0.0003 * Math.sin(2 * Math.PI * 317 * t);
+        const abs = Math.abs(hum);
+        if (abs > maxPeak) maxPeak = abs;
+        sumSq += hum * hum;
+      }
+      frameRmsValues.push(linearToDbfs(Math.sqrt(sumSq / frameSize)));
+    }
+
+    const sorted = [...frameRmsValues].sort((a, b) => a - b);
+    const p90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))] ?? -58;
+    const peakFloorDb = linearToDbfs(maxPeak);
+    const recommendedGateDb = Math.max(
+      -70,
+      Math.min(-24, Math.ceil(p90 + 6)),
+    );
+
+    return {
+      mode: "simulated",
+      measuredFloorDb: Number(p90.toFixed(1)),
+      peakFloorDb: Number(peakFloorDb.toFixed(1)),
+      recommendedGateDb,
+      sampleCount: frameRmsValues.length,
+    };
+  }
+
+  /**
+   * Feeds a deterministic plucked electric-guitar DI note through the exact same
+   * `RealtimeDiDetector` kernel so the Live Tuner & Pick-Attack Indicator can be
+   * health-checked interactively without requiring a plugged-in instrument.
+   */
+  public runSignalHealthTestNote(midi = 57): {
+    onsetDetected: boolean;
+    sustainedFrame: DetectionTelemetryFrame;
+  } {
+    const sampleRate = 48000;
+    const samples = synthesizeGuitarDiClip(
+      { sampleRate, durationSec: 0.45, noiseFloorAmplitude: 0.0004, seed: midi * 97 },
+      [{ startSec: 0.06, durationSec: 0.34, midi, gain: 0.5, picked: true }],
+    );
+
+    const detector = new RealtimeDiDetector({
+      sampleRate,
+      noiseGateDb: this.noiseGateDb,
+      latencyCompensationMs: this.latencyCompensationMs,
+    });
+
+    let onsetFrame: DetectionTelemetryFrame | null = null;
+    let sustainedFrame: DetectionTelemetryFrame | null = null;
+
+    for (let i = 0; i < samples.length; i += 128) {
+      const block = samples.subarray(i, Math.min(samples.length, i + 128));
+      const frames = detector.processBlock(block, i / sampleRate);
+      for (const frame of frames) {
+        if (frame.isOnset && !onsetFrame) {
+          onsetFrame = frame;
+        }
+        if (
+          frame.rawTimestampSec >= 0.16 &&
+          frame.rawTimestampSec <= 0.32 &&
+          frame.frequencyHz !== null
+        ) {
+          sustainedFrame = frame;
+        }
+      }
+    }
+
+    const fallbackFrame: DetectionTelemetryFrame = {
+      timestampSec: 0.2,
+      rawTimestampSec: 0.2,
+      frequencyHz: null,
+      midiFloat: null,
+      nearestMidi: null,
+      noteName: null,
+      centsDeviation: null,
+      confidence: 0,
+      rms: 0,
+      rmsDb: -60,
+      isOnset: false,
+      onsetTimeSec: null,
+      onsetStrength: 0,
+      gated: true,
+    };
+
+    const chosenSustained = sustainedFrame ?? onsetFrame ?? fallbackFrame;
+
+    // Emit the onset pulse first, then the stabilized sustained pitch readout
+    if (onsetFrame) {
+      this.emitTelemetry({
+        ...chosenSustained,
+        isOnset: true,
+        onsetTimeSec: onsetFrame.onsetTimeSec,
+        onsetStrength: onsetFrame.onsetStrength,
+      });
+    } else {
+      this.emitTelemetry(chosenSustained);
+    }
+
+    this.emitMeter({
+      rmsDb: Number(Math.max(-60, chosenSustained.rmsDb).toFixed(1)),
+      peakDb: Number(Math.max(-60, chosenSustained.rmsDb + 3).toFixed(1)),
+      clipping: false,
+    });
+
+    return {
+      onsetDetected: onsetFrame !== null,
+      sustainedFrame: chosenSustained,
+    };
+  }
+
+  /**
    * Runs the guided loopback / click-detection latency calibration routine.
-   * - "hardware": emits a high-SNR chirp click train to AudioContext.destination while
-   *   recording dry-DI input, then measures round-trip offset via matched-filter cross-correlation.
-   * - "simulated": runs the exact same DSP probe and detector against a deterministic browser-latency
-   *   loopback model so the calibration workflow can be verified even without a physical patch cable.
    */
   public async runLoopbackCalibration(options: {
     mode: "hardware" | "simulated";
@@ -505,7 +698,6 @@ export class DryDiInputManager {
         );
       }
 
-      // Mute direct monitoring during loopback test to prevent feedback loops
       const prevMonitor = this.directMonitorEnabled;
       this.setDirectMonitoring(false);
 
@@ -537,7 +729,6 @@ export class DryDiInputManager {
       recorded = concatFloat32Arrays(this.recordedChunks);
       this.recordedChunks = [];
     } else {
-      // Deterministic loopback verification pass using browser-reported latency + realistic interface overhead
       const targetMs =
         options.simulatedRoundTripMs ??
         Math.max(8.5, Number((diag.totalBrowserLatencyMs + 5.2).toFixed(2)));
@@ -601,6 +792,7 @@ export class DryDiInputManager {
     this.monitorGainNode = null;
     this.captureWorkletNode = null;
     this.silentSinkGain = null;
+    this.lastTelemetry = null;
     this.emitMeter({ rmsDb: -60, peakDb: -60, clipping: false });
   }
 }

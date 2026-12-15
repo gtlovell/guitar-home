@@ -47,6 +47,43 @@ export function getMimeTypeForAudioPath(filePath: string): string {
 }
 
 const ACTIVE_DEVICE_PREF_KEY = "settings/active-device-profile.json";
+const AUDIO_DETECTION_SETTINGS_KEY = "settings/audio-detection.json";
+
+export interface StoredAudioDetectionSettings {
+  noiseGateDb: number;
+}
+
+export async function getAudioDetectionSettings(): Promise<StoredAudioDetectionSettings> {
+  const store = getServerAssetStore();
+  const asset = await store.get(AUDIO_DETECTION_SETTINGS_KEY);
+  if (!asset) return { noiseGateDb: -50 };
+  try {
+    const parsed = JSON.parse(Buffer.from(asset.data).toString("utf8")) as {
+      noiseGateDb?: unknown;
+    };
+    const db =
+      typeof parsed.noiseGateDb === "number" && Number.isFinite(parsed.noiseGateDb)
+        ? Math.max(-75, Math.min(-18, parsed.noiseGateDb))
+        : -50;
+    return { noiseGateDb: db };
+  } catch {
+    return { noiseGateDb: -50 };
+  }
+}
+
+export async function setAudioDetectionSettings(
+  settings: StoredAudioDetectionSettings,
+): Promise<StoredAudioDetectionSettings> {
+  const normalized: StoredAudioDetectionSettings = {
+    noiseGateDb: Math.max(-75, Math.min(-18, Number(settings.noiseGateDb) || -50)),
+  };
+  const store = getServerAssetStore();
+  const payload = Buffer.from(JSON.stringify(normalized, null, 2), "utf8");
+  await store.put(AUDIO_DETECTION_SETTINGS_KEY, new Uint8Array(payload), {
+    contentType: "application/json",
+  });
+  return normalized;
+}
 
 export async function getActiveDeviceProfileId(): Promise<string | null> {
   const store = getServerAssetStore();

@@ -1,0 +1,90 @@
+{
+  "id": "sustained-frets-0-22",
+  "scenario": "sustained_notes",
+  "source": "synthetic",
+  "sampleRate": 44100,
+  "toleranceCents": 5,
+  "toleranceOnsetMs": 10,
+  "notes": [
+    {
+      "startSec": 0.08,
+      "durationSec": 0.34,
+      "midi": 38,
+      "noteName": "D2",
+      "steadyWindowStartSec": 0.14,
+      "steadyWindowEndSec": 0.38
+    },
+    {
+      "startSec": 0.52,
+      "durationSec": 0.34,
+      "midi": 40,
+      "noteName": "E2",
+      "steadyWindowStartSec": 0.58,
+      "steadyWindowEndSec": 0.82
+    },
+    {
+      "startSec": 0.96,
+      "durationSec": 0.34,
+      "midi": 45,
+      "noteName": "A2",
+      "steadyWindowStartSec": 1.02,
+      "steadyWindowEndSec": 1.26
+    },
+    {
+      "startSec": 1.4,
+      "durationSec": 0.34,
+      "midi": 50,
+      "noteName": "D3",
+      "steadyWindowStartSec": 1.46,
+      "steadyWindowEndSec": 1.7
+    },
+    {
+      "startSec": 1.84,
+      "durationSec": 0.34,
+      "midi": 55,
+      "noteName": "G3",
+      "steadyWindowStartSec": 1.9,
+      "steadyWindowEndSec": 2.14
+    },
+    {
+      "startSec": 2.28,
+      "durationSec": 0.34,
+      "midi": 59,
+      "noteName": "B3",
+      "steadyWindowStartSec": 2.34,
+      "steadyWindowEndSec": 2.58
+    },
+    {
+      "startSec": 2.72,
+      "durationSec": 0.34,
+      "midi": 64,
+      "noteName": "E4",
+      "steadyWindowStartSec": 2.78,
+      "steadyWindowEndSec": 3.02
+    },
+    {
+      "startSec": 3.16,
+      "durationSec": 0.34,
+      "midi": 69,
+      "noteName": "A4",
+      "steadyWindowStartSec": 3.22,
+      "steadyWindowEndSec": 3.46
+    },
+    {
+      "startSec": 3.6,
+      "durationSec": 0.34,
+      "midi": 76,
+      "noteName": "E5",
+      "steadyWindowStartSec": 3.66,
+      "steadyWindowEndSec": 3.9
+    },
+    {
+      "startSec": 4.04,
+      "durationSec": 0.34,
+      "midi": 86,
+      "noteName": "D6",
+      "steadyWindowStartSec": 4.1,
+      "steadyWindowEndSec": 4.34
+    }
+  ]
+}

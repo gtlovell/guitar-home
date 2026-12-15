@@ -1,0 +1,30 @@
+{
+  "id": "bends-half-whole-1p5",
+  "scenario": "bends",
+  "source": "synthetic",
+  "sampleRate": 44100,
+  "peakCentsTolerance": 10,
+  "bends": [
+    {
+      "label": "half-step",
+      "startSec": 0.1,
+      "startMidi": 67,
+      "targetSemitones": 1,
+      "expectedRelease": true
+    },
+    {
+      "label": "whole-step",
+      "startSec": 1.95,
+      "startMidi": 62,
+      "targetSemitones": 2,
+      "expectedRelease": true
+    },
+    {
+      "label": "one-and-half-step",
+      "startSec": 3.85,
+      "startMidi": 69,
+      "targetSemitones": 3,
+      "expectedRelease": true
+    }
+  ]
+}

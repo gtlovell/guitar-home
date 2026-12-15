@@ -1,0 +1,19 @@
+{
+  "id": "shuffle-rhythm",
+  "scenario": "rhythm_onsets",
+  "groove": "shuffle",
+  "bpm": 112,
+  "source": "synthetic",
+  "sampleRate": 44100,
+  "toleranceOnsetMs": 10,
+  "onsetsSec": [
+    0.1,
+    0.4571,
+    0.6357,
+    0.9929,
+    1.1714,
+    1.5286,
+    1.7071,
+    2.0643
+  ]
+}

@@ -4,6 +4,9 @@
   "private": true,
   "description": "Personal web-based electric guitar practice studio",
   "scripts": {
+    "build:worklets": "node scripts/build-worklets.mjs",
+    "predev": "npm run build:worklets",
+    "prebuild": "npm run build:worklets",
     "dev": "next dev --turbopack",
     "build": "next build",
     "start": "next start",

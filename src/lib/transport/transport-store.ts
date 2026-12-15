@@ -27,6 +27,15 @@ export interface TransportState {
   currentBeat: number; // 1..4
   inputLevelDb: number; // -60..0
   inputClipping: boolean;
+  noiseGateDb: number; // -75..-18 dBFS
+  livePitchNoteName: string | null;
+  livePitchHz: number | null;
+  liveMidiFloat: number | null;
+  liveCentsDeviation: number | null;
+  livePitchConfidence: number;
+  liveGated: boolean;
+  liveOnsetCount: number;
+  lastOnsetPulseAt: number;
   hasLoadedAudio: boolean;
   timeStretchReady: boolean;
   isRecordingTake: boolean;
@@ -51,6 +60,16 @@ export interface TransportState {
   setBpm: (bpm: number) => void;
   setInputLevelDb: (db: number) => void;
   setInputClipping: (clipping: boolean) => void;
+  setNoiseGateDb: (db: number) => void;
+  updateLiveTelemetry: (telemetry: {
+    noteName: string | null;
+    frequencyHz: number | null;
+    midiFloat: number | null;
+    centsDeviation: number | null;
+    confidence: number;
+    gated: boolean;
+    isOnset: boolean;
+  }) => void;
   setAudioEngineStatus: (status: {
     hasLoadedAudio: boolean;
     timeStretchReady?: boolean;
@@ -93,6 +112,15 @@ const INITIAL_STATE = {
   currentBeat: 1,
   inputLevelDb: -60,
   inputClipping: false,
+  noiseGateDb: -50,
+  livePitchNoteName: null as string | null,
+  livePitchHz: null as number | null,
+  liveMidiFloat: null as number | null,
+  liveCentsDeviation: null as number | null,
+  livePitchConfidence: 0,
+  liveGated: true,
+  liveOnsetCount: 0,
+  lastOnsetPulseAt: 0,
   hasLoadedAudio: false,
   timeStretchReady: false,
   isRecordingTake: false,
@@ -253,6 +281,25 @@ export const useTransportStore = create<TransportState>((set) => ({
     }),
 
   setInputClipping: (clipping) => set({ inputClipping: clipping }),
+
+  setNoiseGateDb: (db) =>
+    set({
+      noiseGateDb: Math.round(clamp(db, -75, -18) * 10) / 10,
+    }),
+
+  updateLiveTelemetry: (telemetry) =>
+    set((state) => ({
+      livePitchNoteName: telemetry.noteName,
+      livePitchHz: telemetry.frequencyHz,
+      liveMidiFloat: telemetry.midiFloat,
+      liveCentsDeviation: telemetry.centsDeviation,
+      livePitchConfidence: telemetry.confidence,
+      liveGated: telemetry.gated,
+      liveOnsetCount: telemetry.isOnset
+        ? state.liveOnsetCount + 1
+        : state.liveOnsetCount,
+      lastOnsetPulseAt: telemetry.isOnset ? Date.now() : state.lastOnsetPulseAt,
+    })),
 
   setAudioEngineStatus: (status) =>
     set((state) => ({

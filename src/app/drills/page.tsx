@@ -1,4 +1,6 @@
 import { Activity, AudioLines, Timer, Waves } from "lucide-react";
+import { LiveTuner } from "@/components/studio/LiveTuner";
+import { TakeAnalyzerPanel } from "@/components/studio/TakeAnalyzerPanel";
 
 const MVP_DRILLS = [
   {
@@ -49,9 +51,14 @@ export default function DrillsPage() {
           style={{ color: "var(--studio-ink-secondary)" }}
         >
           Measure bends, vibrato, legato evenness, and funk pocket directly from
-          your dry DI signal with note-level scoring.
+          your dry DI signal with real-time pitch/onset telemetry and offline
+          contour analysis.
         </p>
       </header>
+
+      <LiveTuner compact />
+
+      <TakeAnalyzerPanel />
 
       <section
         aria-label="Core MVP technique drills"
@@ -112,9 +119,9 @@ export default function DrillsPage() {
                 </span>
                 <span
                   className="font-mono text-[11px]"
-                  style={{ color: "var(--studio-ink-muted)" }}
+                  style={{ color: "var(--studio-accent)" }}
                 >
-                  Live DI scoring in M2 / M6
+                  Detection core active · Scored drills in M6
                 </span>
               </div>
             </article>

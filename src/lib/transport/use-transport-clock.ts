@@ -25,31 +25,55 @@ export function useTransportClock(): void {
   const seekNonce = useTransportStore((s) => s.seekNonce);
   const hasLoadedAudio = useTransportStore((s) => s.hasLoadedAudio);
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
+  const noiseGateDb = useTransportStore((s) => s.noiseGateDb);
 
   const advanceTime = useTransportStore((s) => s.advanceTime);
   const syncAudioTime = useTransportStore((s) => s.syncAudioTime);
   const setPlaying = useTransportStore((s) => s.setPlaying);
   const setInputLevelDb = useTransportStore((s) => s.setInputLevelDb);
   const setInputClipping = useTransportStore((s) => s.setInputClipping);
+  const updateLiveTelemetry = useTransportStore((s) => s.updateLiveTelemetry);
 
   const lastTimestampRef = useRef<number | null>(null);
   const lastSeekNonceRef = useRef<number>(seekNonce);
 
-  // Subscribe live dry-DI input meter -> TransportBar
+  // Subscribe live dry-DI input meter & pitch/onset telemetry -> TransportBar & LiveTuner
   useEffect(() => {
     const di = getDryDiInputManager();
-    const unsub = di.subscribeMeter((reading) => {
+    const unsubMeter = di.subscribeMeter((reading) => {
       setInputLevelDb(reading.rmsDb);
       setInputClipping(reading.clipping);
     });
-    return unsub;
-  }, [setInputLevelDb, setInputClipping]);
+    const unsubTelemetry = di.subscribeTelemetry((frame) => {
+      updateLiveTelemetry({
+        noteName: frame.noteName,
+        frequencyHz: frame.frequencyHz,
+        midiFloat: frame.midiFloat,
+        centsDeviation: frame.centsDeviation,
+        confidence: frame.confidence,
+        gated: frame.gated,
+        isOnset: frame.isOnset,
+      });
+    });
+    return () => {
+      unsubMeter();
+      unsubTelemetry();
+    };
+  }, [setInputLevelDb, setInputClipping, updateLiveTelemetry]);
 
-  // Keep engine informed of calibrated device output latency & end-of-track callback
+  // Sync calibrated noise gate threshold -> DryDiInputManager & AudioWorklet
+  useEffect(() => {
+    getDryDiInputManager().setNoiseGateDb(noiseGateDb);
+  }, [noiseGateDb]);
+
+  // Keep engine & DI detector informed of calibrated device latency & end-of-track callback
   useEffect(() => {
     const engine = getStudioPlaybackEngine();
     engine.setCalibratedOutputLatencyMs(
       activeDeviceProfile?.outputLatencyMs ?? 0,
+    );
+    getDryDiInputManager().setLatencyCompensationMs(
+      activeDeviceProfile?.inputLatencyMs ?? 0,
     );
     engine.setOnEnded(() => {
       setPlaying(false);

@@ -1,0 +1,21 @@
+{
+  "id": "legato-run",
+  "scenario": "legato",
+  "source": "synthetic",
+  "sampleRate": 44100,
+  "expectedPickedCount": 1,
+  "expectedHammerOnCount": 3,
+  "expectedPullOffCount": 3,
+  "expectedMeanIoiMs": 150,
+  "ioiToleranceMs": 12,
+  "minOverallEvenness": 70,
+  "midiNotes": [
+    62,
+    64,
+    66,
+    67,
+    66,
+    64,
+    62
+  ]
+}

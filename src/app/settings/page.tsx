@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -15,9 +15,11 @@ import {
   RefreshCw,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import type { DeviceProfile } from "@/core";
+import { LiveTuner } from "@/components/studio/LiveTuner";
 import { isOpfsAvailable } from "@/lib/storage/opfs-asset-store";
 import {
   ensureStudioAudioContextRunning,
@@ -30,6 +32,7 @@ import {
   type CalibrationWizardResult,
   type DiMeterReading,
   type DiTrackConstraintStatus,
+  type NoiseGateCalibrationResult,
 } from "@/lib/audio/di-input";
 import { useTransportStore } from "@/lib/transport/transport-store";
 
@@ -51,6 +54,14 @@ interface HealthResponse {
 }
 
 const METER_BARS = 24;
+
+function getRangeVars(value: number, min: number, max: number): CSSProperties {
+  return {
+    "--control-value": value,
+    "--attr-min": min,
+    "--attr-max": max,
+  } as CSSProperties;
+}
 
 export default function AudioAndSettingsPage() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -95,11 +106,18 @@ export default function AudioAndSettingsPage() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Noise-gate calibration state
+  const [isCalibratingGate, setIsCalibratingGate] = useState(false);
+  const [gateCalibrationResult, setGateCalibrationResult] =
+    useState<NoiseGateCalibrationResult | null>(null);
+
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
   const setActiveDeviceProfile = useTransportStore(
     (s) => s.setActiveDeviceProfile,
   );
   const setMlWorkerState = useTransportStore((s) => s.setMlWorkerState);
+  const noiseGateDb = useTransportStore((s) => s.noiseGateDb);
+  const setNoiseGateDb = useTransportStore((s) => s.setNoiseGateDb);
 
   const refreshDiagnostics = useCallback(async () => {
     await ensureStudioAudioContextRunning();
@@ -205,6 +223,8 @@ export default function AudioAndSettingsPage() {
         channel: selectedChannel - 1,
         gain: inputGain,
         directMonitor,
+        noiseGateDb,
+        latencyCompensationMs: activeDeviceProfile?.inputLatencyMs ?? 0,
       });
       setIsArmed(true);
       setConstraintStatus(settings);
@@ -317,6 +337,45 @@ export default function AudioAndSettingsPage() {
     const res = await fetch(`/api/device-profiles/${id}`, { method: "DELETE" });
     if (!res.ok) return;
     await fetchProfiles();
+  };
+
+  const persistNoiseGateDb = async (nextDb: number) => {
+    setNoiseGateDb(nextDb);
+    getDryDiInputManager().setNoiseGateDb(nextDb);
+    const res = await fetch("/api/audio-settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ noiseGateDb: nextDb }),
+    });
+    if (res.ok) {
+      setStatusMessage(
+        `Saved DI noise-gate threshold at ${nextDb.toFixed(1)} dBFS.`,
+      );
+    }
+  };
+
+  const handleCalibrateNoiseGate = async (mode: "hardware" | "simulated") => {
+    setErrorMessage(null);
+    setIsCalibratingGate(true);
+    try {
+      const result = await getDryDiInputManager().calibrateNoiseFloor({
+        mode,
+        durationMs: 1200,
+      });
+      await persistNoiseGateDb(result.recommendedGateDb);
+      setGateCalibrationResult(result);
+      setStatusMessage(
+        `Measured ambient floor ${result.measuredFloorDb} dBFS (peak ${result.peakFloorDb} dBFS). Set noise gate to ${result.recommendedGateDb} dBFS (+6 dB headroom).`,
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : "Could not calibrate noise-gate threshold.",
+      );
+    } finally {
+      setIsCalibratingGate(false);
+    }
   };
 
   const normalizedMeter = Math.max(0, Math.min(1, (meter.rmsDb + 60) / 60));
@@ -951,6 +1010,162 @@ export default function AudioAndSettingsPage() {
               Save &amp; Activate Calibrated DeviceProfile
             </button>
           </div>
+        </section>
+      </div>
+
+      {/* Middle Row: Real-Time DI Tuner & Noise-Gate Calibration (M2) */}
+      <div className="grid gap-5 lg:grid-cols-2">
+        <LiveTuner />
+
+        <section
+          aria-label="Noise-gate threshold calibration"
+          data-testid="noise-gate-calibration"
+          className="flex flex-col gap-4 rounded-xl p-5"
+          style={{
+            backgroundColor: "var(--studio-surface)",
+            border: "1px solid var(--studio-border)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <SlidersHorizontal
+                aria-hidden="true"
+                className="h-4 w-4"
+                style={{ color: "var(--studio-primary-text)" }}
+              />
+              <h2 className="m-0 text-sm font-semibold">
+                DI Noise-Gate Threshold Calibration
+              </h2>
+            </div>
+            <span
+              data-testid="noise-gate-value"
+              className="rounded px-2 py-0.5 font-mono text-xs tabular-nums"
+              style={{
+                backgroundColor: "var(--studio-well)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-accent)",
+              }}
+            >
+              {noiseGateDb.toFixed(1)} dBFS
+            </span>
+          </div>
+
+          <p
+            id="noise-gate-hint"
+            className="m-0 text-xs leading-relaxed"
+            style={{ color: "var(--studio-ink-secondary)" }}
+          >
+            Rejects 50/60 Hz mains hum, single-coil pickup buzz, and cable floor
+            noise between phrases so the pitch &amp; onset detector only tracks
+            real notes. Hold strings muted and measure your ambient floor to set
+            a clean +6 dB threshold.
+          </p>
+
+          <div
+            className="flex flex-col gap-2.5 rounded-lg p-3.5"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <label
+                htmlFor="noise-gate-slider"
+                style={{ color: "var(--studio-ink-secondary)" }}
+              >
+                Gate Threshold
+              </label>
+              <span
+                className="font-mono text-[11px] tabular-nums"
+                style={{ color: "var(--studio-ink-muted)" }}
+              >
+                Live RMS {meter.rmsDb.toFixed(1)} dBFS (
+                {meter.rmsDb >= noiseGateDb ? "OPEN" : "GATED"})
+              </span>
+            </div>
+
+            <input
+              id="noise-gate-slider"
+              data-testid="noise-gate-slider"
+              type="range"
+              min={-75}
+              max={-18}
+              step={0.5}
+              value={noiseGateDb}
+              aria-describedby="noise-gate-hint"
+              aria-valuetext={`${noiseGateDb.toFixed(1)} dBFS`}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setNoiseGateDb(next);
+                getDryDiInputManager().setNoiseGateDb(next);
+              }}
+              onPointerUp={() => void persistNoiseGateDb(noiseGateDb)}
+              onKeyUp={() => void persistNoiseGateDb(noiseGateDb)}
+              className="studio-range"
+              style={getRangeVars(noiseGateDb, -75, -18)}
+            />
+
+            <div
+              className="flex justify-between font-mono text-[10px] tabular-nums"
+              style={{ color: "var(--studio-ink-muted)" }}
+            >
+              <span>-75 dBFS (Sensitive)</span>
+              <span>-50 dBFS (Default)</span>
+              <span>-18 dBFS (Aggressive)</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isCalibratingGate}
+              onClick={() =>
+                void handleCalibrateNoiseGate(isArmed ? "hardware" : "simulated")
+              }
+              data-testid="calibrate-noise-gate-btn"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--studio-accent-soft)",
+                border: "1px solid var(--studio-accent)",
+                color: "var(--studio-accent)",
+              }}
+            >
+              <SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>
+                {isCalibratingGate
+                  ? "Measuring Floor..."
+                  : isArmed
+                    ? "Measure Muted Guitar Floor"
+                    : "Calibrate Pickup Floor (Simulated)"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void persistNoiseGateDb(noiseGateDb)}
+              data-testid="save-noise-gate-btn"
+              className="inline-flex h-9 items-center rounded-lg px-3 text-xs font-medium"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border-strong)",
+                color: "var(--studio-ink)",
+              }}
+            >
+              Save Threshold
+            </button>
+          </div>
+
+          {gateCalibrationResult ? (
+            <div
+              data-testid="noise-gate-result"
+              className="font-mono text-[11px] tabular-nums"
+              style={{ color: "var(--studio-success)" }}
+            >
+              Floor: {gateCalibrationResult.measuredFloorDb} dBFS (peak{" "}
+              {gateCalibrationResult.peakFloorDb} dBFS) → Gate set to{" "}
+              {gateCalibrationResult.recommendedGateDb} dBFS
+            </div>
+          ) : null}
         </section>
       </div>
 

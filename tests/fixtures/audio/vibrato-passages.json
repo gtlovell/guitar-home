@@ -1,0 +1,25 @@
+{
+  "id": "vibrato-passages",
+  "scenario": "vibrato",
+  "source": "synthetic",
+  "sampleRate": 44100,
+  "rateToleranceHz": 0.45,
+  "widthToleranceCents": 15,
+  "minEvenness": 75,
+  "passages": [
+    {
+      "startSec": 0.1,
+      "durationSec": 1.65,
+      "midi": 69,
+      "rateHz": 5,
+      "widthCents": 65
+    },
+    {
+      "startSec": 2,
+      "durationSec": 1.65,
+      "midi": 64,
+      "rateHz": 6.2,
+      "widthCents": 90
+    }
+  ]
+}

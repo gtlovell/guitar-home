@@ -8,3 +8,5 @@ export * from "./audio/wav";
 export * from "./audio/waveform";
 export * from "./audio/loop-scheduler";
 export * from "./audio/latency-calibration";
+export * from "./dsp";
+export * from "./analysis";

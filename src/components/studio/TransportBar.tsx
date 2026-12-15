@@ -41,6 +41,9 @@ export function TransportBar() {
   const currentBeat = useTransportStore((s) => s.currentBeat);
   const inputLevelDb = useTransportStore((s) => s.inputLevelDb);
   const inputClipping = useTransportStore((s) => s.inputClipping);
+  const livePitchNoteName = useTransportStore((s) => s.livePitchNoteName);
+  const liveCentsDeviation = useTransportStore((s) => s.liveCentsDeviation);
+  const liveOnsetCount = useTransportStore((s) => s.liveOnsetCount);
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
 
   const togglePlay = useTransportStore((s) => s.togglePlay);
@@ -427,6 +430,23 @@ export function TransportBar() {
                 );
               })}
             </div>
+            {livePitchNoteName ? (
+              <span
+                data-testid="transport-live-pitch"
+                className="ml-1 border-l pl-1.5 font-mono text-[11px] tabular-nums"
+                style={{
+                  borderColor: "var(--studio-border)",
+                  color:
+                    liveCentsDeviation !== null &&
+                    Math.abs(liveCentsDeviation) <= 5
+                      ? "var(--studio-success)"
+                      : "var(--studio-accent)",
+                }}
+              >
+                {livePitchNoteName}
+                {liveOnsetCount > 0 ? " ·" : ""}
+              </span>
+            ) : null}
           </div>
 
           {/* Active DeviceProfile badge */}

@@ -14,6 +14,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
   const setActiveDeviceProfile = useTransportStore(
     (s) => s.setActiveDeviceProfile,
   );
+  const setNoiseGateDb = useTransportStore((s) => s.setNoiseGateDb);
 
   useEffect(() => {
     let cancelled = false;
@@ -66,13 +67,30 @@ export function StudioShell({ children }: { children: ReactNode }) {
       } catch {
         // Keep default uncalibrated summary if request fails
       }
+
+      // 3. Reload persisted noise-gate threshold across sessions
+      try {
+        const audioSettingsRes = await fetch("/api/audio-settings", {
+          cache: "no-store",
+        });
+        if (audioSettingsRes.ok) {
+          const data = (await audioSettingsRes.json()) as {
+            settings?: { noiseGateDb?: number };
+          };
+          if (!cancelled && typeof data.settings?.noiseGateDb === "number") {
+            setNoiseGateDb(data.settings.noiseGateDb);
+          }
+        }
+      } catch {
+        // Keep default noise gate if request fails
+      }
     }
 
     void hydrateStudioState();
     return () => {
       cancelled = true;
     };
-  }, [setMlWorkerState, setActiveDeviceProfile]);
+  }, [setMlWorkerState, setActiveDeviceProfile, setNoiseGateDb]);
 
   return (
     <div
