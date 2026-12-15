@@ -1,0 +1,243 @@
+import { create } from "zustand";
+
+export interface ActiveDeviceProfileSummary {
+  id: string;
+  inputDevice: string;
+  channel: number;
+  inputLatencyMs: number;
+  outputLatencyMs: number;
+}
+
+export type MlWorkerConnectionState = "checking" | "connected" | "offline";
+
+export interface TransportState {
+  activeTrackTitle: string;
+  activeTrackMeta: string;
+  isPlaying: boolean;
+  currentTime: number;
+  duration: number;
+  speed: number; // 25..100 integer percent
+  loopEnabled: boolean;
+  loopStart: number;
+  loopEnd: number;
+  metronomeEnabled: boolean;
+  bpm: number;
+  currentBeat: number; // 1..4
+  inputLevelDb: number; // -60..0
+  activeDeviceProfile: ActiveDeviceProfileSummary | null;
+  mlWorkerStatus: MlWorkerConnectionState;
+  mlWorkerUrl: string;
+
+  // Actions
+  togglePlay: () => void;
+  setPlaying: (playing: boolean) => void;
+  seek: (seconds: number) => void;
+  scrubBy: (deltaSeconds: number) => void;
+  advanceTime: (deltaRealSeconds: number) => void;
+  setSpeed: (percent: number) => void;
+  toggleLoop: () => void;
+  setLoopStartAtPlayhead: () => void;
+  setLoopEndAtPlayhead: () => void;
+  setLoopBounds: (start: number, end: number) => void;
+  toggleMetronome: () => void;
+  setBpm: (bpm: number) => void;
+  setInputLevelDb: (db: number) => void;
+  setActiveDeviceProfile: (profile: ActiveDeviceProfileSummary | null) => void;
+  setMlWorkerState: (status: MlWorkerConnectionState, url?: string) => void;
+  loadTrack: (track: {
+    title: string;
+    meta: string;
+    duration: number;
+    bpm: number;
+  }) => void;
+  resetTransport: () => void;
+}
+
+const DEFAULT_DURATION = 180;
+const MIN_LOOP_SPAN_SECONDS = 0.5;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+const INITIAL_STATE = {
+  activeTrackTitle: "D Dorian Legato & Singing Bend Study",
+  activeTrackMeta: "108 BPM · 4/4 · D Dorian",
+  isPlaying: false,
+  currentTime: 0,
+  duration: DEFAULT_DURATION,
+  speed: 100,
+  loopEnabled: false,
+  loopStart: 0,
+  loopEnd: 16,
+  metronomeEnabled: false,
+  bpm: 108,
+  currentBeat: 1,
+  inputLevelDb: -60,
+  activeDeviceProfile: {
+    id: "dev-default-usb",
+    inputDevice: "USB DI (Uncalibrated)",
+    channel: 1,
+    inputLatencyMs: 0,
+    outputLatencyMs: 0,
+  } as ActiveDeviceProfileSummary | null,
+  mlWorkerStatus: "checking" as MlWorkerConnectionState,
+  mlWorkerUrl:
+    process.env.NEXT_PUBLIC_ML_WORKER_URL || "http://127.0.0.1:8765",
+};
+
+export const useTransportStore = create<TransportState>((set) => ({
+  ...INITIAL_STATE,
+
+  togglePlay: () =>
+    set((state) => ({
+      isPlaying: !state.isPlaying,
+    })),
+
+  setPlaying: (playing) => set({ isPlaying: playing }),
+
+  seek: (seconds) =>
+    set((state) => {
+      const nextTime = clamp(seconds, 0, state.duration);
+      const beatsPerSecond = (state.bpm * (state.speed / 100)) / 60;
+      const beatIndex = Math.floor(nextTime * beatsPerSecond) % 4;
+      return {
+        currentTime: nextTime,
+        currentBeat: beatIndex + 1,
+      };
+    }),
+
+  scrubBy: (deltaSeconds) =>
+    set((state) => {
+      const nextTime = clamp(state.currentTime + deltaSeconds, 0, state.duration);
+      const beatsPerSecond = (state.bpm * (state.speed / 100)) / 60;
+      const beatIndex = Math.floor(nextTime * beatsPerSecond) % 4;
+      return {
+        currentTime: nextTime,
+        currentBeat: beatIndex + 1,
+      };
+    }),
+
+  advanceTime: (deltaRealSeconds) =>
+    set((state) => {
+      if (!state.isPlaying || deltaRealSeconds <= 0) return state;
+      const scaledDelta = deltaRealSeconds * (state.speed / 100);
+      let nextTime = state.currentTime + scaledDelta;
+
+      if (state.loopEnabled && state.loopEnd > state.loopStart) {
+        if (nextTime >= state.loopEnd || nextTime < state.loopStart) {
+          const span = state.loopEnd - state.loopStart;
+          const overshoot = Math.max(0, nextTime - state.loopEnd);
+          nextTime = state.loopStart + (overshoot % span);
+        }
+      } else if (nextTime >= state.duration) {
+        nextTime = state.duration;
+        return {
+          currentTime: nextTime,
+          isPlaying: false,
+        };
+      }
+
+      const beatsPerSecond = state.bpm / 60;
+      const beatIndex = Math.floor(nextTime * beatsPerSecond) % 4;
+      return {
+        currentTime: nextTime,
+        currentBeat: beatIndex + 1,
+      };
+    }),
+
+  setSpeed: (percent) =>
+    set({
+      speed: Math.round(clamp(percent, 25, 100)),
+    }),
+
+  toggleLoop: () =>
+    set((state) => ({
+      loopEnabled: !state.loopEnabled,
+    })),
+
+  setLoopStartAtPlayhead: () =>
+    set((state) => {
+      const nextStart = clamp(
+        state.currentTime,
+        0,
+        Math.max(0, state.duration - MIN_LOOP_SPAN_SECONDS),
+      );
+      const nextEnd =
+        state.loopEnd <= nextStart + MIN_LOOP_SPAN_SECONDS
+          ? clamp(nextStart + 8, MIN_LOOP_SPAN_SECONDS, state.duration)
+          : state.loopEnd;
+      return {
+        loopStart: Number(nextStart.toFixed(2)),
+        loopEnd: Number(nextEnd.toFixed(2)),
+      };
+    }),
+
+  setLoopEndAtPlayhead: () =>
+    set((state) => {
+      const minEnd = Math.min(state.duration, state.loopStart + MIN_LOOP_SPAN_SECONDS);
+      const nextEnd = clamp(state.currentTime, minEnd, state.duration);
+      return {
+        loopEnd: Number(nextEnd.toFixed(2)),
+      };
+    }),
+
+  setLoopBounds: (start, end) =>
+    set((state) => {
+      const clampedStart = clamp(start, 0, Math.max(0, state.duration - MIN_LOOP_SPAN_SECONDS));
+      const clampedEnd = clamp(
+        end,
+        Math.min(state.duration, clampedStart + MIN_LOOP_SPAN_SECONDS),
+        state.duration,
+      );
+      return {
+        loopStart: Number(clampedStart.toFixed(2)),
+        loopEnd: Number(clampedEnd.toFixed(2)),
+      };
+    }),
+
+  toggleMetronome: () =>
+    set((state) => ({
+      metronomeEnabled: !state.metronomeEnabled,
+    })),
+
+  setBpm: (bpm) =>
+    set({
+      bpm: Math.round(clamp(bpm, 30, 300)),
+    }),
+
+  setInputLevelDb: (db) =>
+    set({
+      inputLevelDb: clamp(db, -60, 0),
+    }),
+
+  setActiveDeviceProfile: (profile) => set({ activeDeviceProfile: profile }),
+
+  setMlWorkerState: (status, url) =>
+    set((state) => ({
+      mlWorkerStatus: status,
+      mlWorkerUrl: url ?? state.mlWorkerUrl,
+    })),
+
+  loadTrack: (track) =>
+    set({
+      activeTrackTitle: track.title,
+      activeTrackMeta: track.meta,
+      duration: Math.max(1, track.duration),
+      bpm: Math.round(clamp(track.bpm, 30, 300)),
+      currentTime: 0,
+      loopStart: 0,
+      loopEnd: Math.min(16, Math.max(1, track.duration)),
+      isPlaying: false,
+      currentBeat: 1,
+    }),
+
+  resetTransport: () => set({ ...INITIAL_STATE }),
+}));
+
+export function formatTimecode(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
