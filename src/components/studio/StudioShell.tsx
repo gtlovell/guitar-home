@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, type ReactNode } from "react";
+import type { DeviceProfile } from "@/core";
 import { KeyboardShortcutsListener } from "./KeyboardShortcutsListener";
 import { StudioNavRail } from "./StudioNavRail";
 import { TransportBar } from "./TransportBar";
@@ -10,36 +11,68 @@ import { useTransportStore } from "@/lib/transport/transport-store";
 export function StudioShell({ children }: { children: ReactNode }) {
   useTransportClock();
   const setMlWorkerState = useTransportStore((s) => s.setMlWorkerState);
+  const setActiveDeviceProfile = useTransportStore(
+    (s) => s.setActiveDeviceProfile,
+  );
 
   useEffect(() => {
     let cancelled = false;
 
-    async function checkWorkerHealth() {
+    async function hydrateStudioState() {
+      // 1. Check ML worker & DB health
       try {
         const res = await fetch("/api/health", { cache: "no-store" });
         if (!res.ok) {
           if (!cancelled) setMlWorkerState("offline");
-          return;
-        }
-        const data = (await res.json()) as {
-          mlWorker?: { status?: "connected" | "offline"; url?: string };
-        };
-        if (!cancelled) {
-          setMlWorkerState(
-            data.mlWorker?.status === "connected" ? "connected" : "offline",
-            data.mlWorker?.url,
-          );
+        } else {
+          const data = (await res.json()) as {
+            mlWorker?: { status?: "connected" | "offline"; url?: string };
+          };
+          if (!cancelled) {
+            setMlWorkerState(
+              data.mlWorker?.status === "connected" ? "connected" : "offline",
+              data.mlWorker?.url,
+            );
+          }
         }
       } catch {
         if (!cancelled) setMlWorkerState("offline");
       }
+
+      // 2. Reload calibrated DeviceProfile automatically across sessions
+      try {
+        const profRes = await fetch("/api/device-profiles", {
+          cache: "no-store",
+        });
+        if (profRes.ok) {
+          const profData = (await profRes.json()) as {
+            profiles: DeviceProfile[];
+            activeProfileId: string | null;
+          };
+          const chosen =
+            profData.profiles.find((p) => p.id === profData.activeProfileId) ??
+            profData.profiles[0] ??
+            null;
+          if (!cancelled && chosen) {
+            setActiveDeviceProfile({
+              id: chosen.id,
+              inputDevice: chosen.input_device,
+              channel: chosen.channel,
+              inputLatencyMs: chosen.input_latency_ms,
+              outputLatencyMs: chosen.output_latency_ms,
+            });
+          }
+        }
+      } catch {
+        // Keep default uncalibrated summary if request fails
+      }
     }
 
-    void checkWorkerHealth();
+    void hydrateStudioState();
     return () => {
       cancelled = true;
     };
-  }, [setMlWorkerState]);
+  }, [setMlWorkerState, setActiveDeviceProfile]);
 
   return (
     <div

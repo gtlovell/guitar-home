@@ -4,3 +4,7 @@ export * from "./schema/entities";
 export * from "./storage/migrations";
 export * from "./storage/repository";
 export * from "./storage/asset-store";
+export * from "./audio/wav";
+export * from "./audio/waveform";
+export * from "./audio/loop-scheduler";
+export * from "./audio/latency-calibration";

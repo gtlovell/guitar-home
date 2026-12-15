@@ -1,12 +1,37 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Cable, Database, HardDrive, Server, ShieldCheck } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  Cable,
+  CheckCircle2,
+  Database,
+  HardDrive,
+  Headphones,
+  Info,
+  Mic,
+  MicOff,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import type { DeviceProfile } from "@/core";
 import { isOpfsAvailable } from "@/lib/storage/opfs-asset-store";
 import {
-  useTransportStore,
-  type ActiveDeviceProfileSummary,
-} from "@/lib/transport/transport-store";
+  ensureStudioAudioContextRunning,
+  getBrowserAudioDiagnostics,
+  type BrowserAudioDiagnostics,
+} from "@/lib/audio/audio-context";
+import {
+  getDryDiInputManager,
+  type AudioInputDeviceOption,
+  type CalibrationWizardResult,
+  type DiMeterReading,
+  type DiTrackConstraintStatus,
+} from "@/lib/audio/di-input";
+import { useTransportStore } from "@/lib/transport/transport-store";
 
 interface HealthResponse {
   ok: boolean;
@@ -25,34 +50,50 @@ interface HealthResponse {
   };
 }
 
-const SAMPLE_PROFILES: readonly ActiveDeviceProfileSummary[] = [
-  {
-    id: "dev-default-usb",
-    inputDevice: "USB DI (Uncalibrated)",
-    channel: 1,
-    inputLatencyMs: 0,
-    outputLatencyMs: 0,
-  },
-  {
-    id: "dev-scarlett-di",
-    inputDevice: "Focusrite Scarlett (Ch 2 DI)",
-    channel: 2,
-    inputLatencyMs: 4.8,
-    outputLatencyMs: 5.4,
-  },
-  {
-    id: "dev-ua-volt-di",
-    inputDevice: "Universal Audio Volt (Ch 1 DI)",
-    channel: 1,
-    inputLatencyMs: 4.2,
-    outputLatencyMs: 4.9,
-  },
-] as const;
+const METER_BARS = 24;
 
 export default function AudioAndSettingsPage() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [opfsSupported, setOpfsSupported] = useState<boolean>(false);
-  const [crossOriginIsolated, setCrossOriginIsolated] = useState<boolean>(false);
+  const [opfsSupported, setOpfsSupported] = useState(false);
+  const [crossOriginIsolated, setCrossOriginIsolated] = useState(false);
+  const [audioDiag, setAudioDiag] = useState<BrowserAudioDiagnostics | null>(
+    null,
+  );
+
+  // Persisted SQLite DeviceProfiles
+  const [profiles, setProfiles] = useState<DeviceProfile[]>([]);
+  const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+
+  // Dry DI input device enumeration & live capture controls
+  const [inputDevices, setInputDevices] = useState<AudioInputDeviceOption[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("default");
+  const [profileDeviceName, setProfileDeviceName] = useState<string>(
+    "USB Audio Interface (Dry DI)",
+  );
+  const [selectedChannel, setSelectedChannel] = useState<number>(1); // 1..4 for UI
+  const [inputGain, setInputGain] = useState<number>(1.0);
+  const [directMonitor, setDirectMonitor] = useState<boolean>(false);
+  const [isArmed, setIsArmed] = useState<boolean>(false);
+  const [constraintStatus, setConstraintStatus] =
+    useState<DiTrackConstraintStatus | null>(null);
+  const [meter, setMeter] = useState<DiMeterReading>({
+    rmsDb: -60,
+    peakDb: -60,
+    clipping: false,
+  });
+  const [clipLatched, setClipLatched] = useState<boolean>(false);
+
+  // Guided loopback latency calibration wizard state
+  const [calibrationMode, setCalibrationMode] = useState<
+    "hardware" | "simulated"
+  >("hardware");
+  const [isCalibrating, setIsCalibrating] = useState(false);
+  const [calibrationResult, setCalibrationResult] =
+    useState<CalibrationWizardResult | null>(null);
+  const [inputLatencyDraft, setInputLatencyDraft] = useState<number>(4.8);
+  const [outputLatencyDraft, setOutputLatencyDraft] = useState<number>(5.4);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
   const setActiveDeviceProfile = useTransportStore(
@@ -60,13 +101,76 @@ export default function AudioAndSettingsPage() {
   );
   const setMlWorkerState = useTransportStore((s) => s.setMlWorkerState);
 
+  const refreshDiagnostics = useCallback(async () => {
+    await ensureStudioAudioContextRunning();
+    setAudioDiag(getBrowserAudioDiagnostics());
+  }, []);
+
+  const fetchProfiles = useCallback(async () => {
+    const res = await fetch("/api/device-profiles", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      profiles: DeviceProfile[];
+      activeProfileId: string | null;
+    };
+    setProfiles(data.profiles);
+    setActiveProfileId(data.activeProfileId);
+
+    const active =
+      data.profiles.find((p) => p.id === data.activeProfileId) ??
+      data.profiles[0] ??
+      null;
+    if (active) {
+      setActiveDeviceProfile({
+        id: active.id,
+        inputDevice: active.input_device,
+        channel: active.channel,
+        inputLatencyMs: active.input_latency_ms,
+        outputLatencyMs: active.output_latency_ms,
+      });
+      setProfileDeviceName(active.input_device);
+      setSelectedChannel(Math.max(1, Math.min(4, active.channel || 1)));
+      setInputLatencyDraft(active.input_latency_ms);
+      setOutputLatencyDraft(active.output_latency_ms);
+    }
+  }, [setActiveDeviceProfile]);
+
+  const scanDevices = useCallback(async (requestPermission: boolean) => {
+    setErrorMessage(null);
+    const di = getDryDiInputManager();
+    const list = await di.enumerateInputDevices(requestPermission);
+    setInputDevices(list);
+    const firstDevice = list[0];
+    if (firstDevice && selectedDeviceId === "default") {
+      setSelectedDeviceId(firstDevice.deviceId);
+      if (firstDevice.label) {
+        setProfileDeviceName(firstDevice.label);
+      }
+    }
+  }, [selectedDeviceId]);
+
   useEffect(() => {
     setOpfsSupported(isOpfsAvailable());
     setCrossOriginIsolated(
       typeof window !== "undefined" && Boolean(window.crossOriginIsolated),
     );
+    setAudioDiag(getBrowserAudioDiagnostics());
+
+    const di = getDryDiInputManager();
+    setIsArmed(di.isArmed());
+    if (di.isArmed()) {
+      setConstraintStatus(di.getActiveTrackSettings());
+    }
+
+    const unsubMeter = di.subscribeMeter((reading) => {
+      setMeter(reading);
+      if (reading.clipping) setClipLatched(true);
+    });
 
     let cancelled = false;
+    void fetchProfiles();
+    void scanDevices(false);
+
     fetch("/api/health", { cache: "no-store" })
       .then((res) => (res.ok ? (res.json() as Promise<HealthResponse>) : null))
       .then((data) => {
@@ -79,8 +183,144 @@ export default function AudioAndSettingsPage() {
 
     return () => {
       cancelled = true;
+      unsubMeter();
     };
-  }, [setMlWorkerState]);
+  }, [fetchProfiles, scanDevices, setMlWorkerState]);
+
+  const handleArmToggle = async () => {
+    setErrorMessage(null);
+    const di = getDryDiInputManager();
+
+    if (isArmed) {
+      di.disarmInput();
+      setIsArmed(false);
+      setConstraintStatus(null);
+      setStatusMessage("Disarmed dry-DI input.");
+      return;
+    }
+
+    try {
+      const settings = await di.armInput({
+        deviceId: selectedDeviceId,
+        channel: selectedChannel - 1,
+        gain: inputGain,
+        directMonitor,
+      });
+      setIsArmed(true);
+      setConstraintStatus(settings);
+      setAudioDiag(getBrowserAudioDiagnostics());
+      await scanDevices(false);
+      setStatusMessage(
+        `Armed dry-DI input on channel ${selectedChannel} with echoCancellation, noiseSuppression, and autoGainControl disabled.`,
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : "Could not access audio interface input.",
+      );
+    }
+  };
+
+  const handleChannelChange = (ch: number) => {
+    setSelectedChannel(ch);
+    getDryDiInputManager().setChannel(ch - 1);
+  };
+
+  const handleGainChange = (val: number) => {
+    setInputGain(val);
+    getDryDiInputManager().setInputGain(val);
+  };
+
+  const handleDirectMonitorToggle = () => {
+    const next = !directMonitor;
+    setDirectMonitor(next);
+    getDryDiInputManager().setDirectMonitoring(next);
+  };
+
+  const handleRunCalibration = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setIsCalibrating(true);
+
+    try {
+      const di = getDryDiInputManager();
+      const result = await di.runLoopbackCalibration({
+        mode: calibrationMode,
+      });
+      setCalibrationResult(result);
+      setAudioDiag(getBrowserAudioDiagnostics());
+
+      if (result.measurement.validClickCount === 0) {
+        setErrorMessage(
+          "No loopback clicks were detected on the armed input channel. Verify your loopback patch cable (or speaker-to-mic level) and retry, or test with Loopback Pipeline Verification.",
+        );
+      } else {
+        setInputLatencyDraft(result.split.inputLatencyMs);
+        setOutputLatencyDraft(result.split.outputLatencyMs);
+        setStatusMessage(
+          `Measured ${result.measurement.roundTripMs} ms round-trip latency across ${result.measurement.validClickCount} clicks (SNR ${result.measurement.peakSnrDb} dB). Review and save to activate.`,
+        );
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : "Latency calibration could not complete.",
+      );
+    } finally {
+      setIsCalibrating(false);
+    }
+  };
+
+  const handleSaveDeviceProfile = async () => {
+    setErrorMessage(null);
+    const name = profileDeviceName.trim() || "USB Audio Interface (Dry DI)";
+
+    const res = await fetch("/api/device-profiles", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        input_device: name,
+        channel: selectedChannel,
+        input_latency_ms: Math.max(0, Number(inputLatencyDraft) || 0),
+        output_latency_ms: Math.max(0, Number(outputLatencyDraft) || 0),
+        setActive: true,
+      }),
+    });
+
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMessage(err.error || "Could not save DeviceProfile");
+      return;
+    }
+
+    const data = (await res.json()) as { profile: DeviceProfile };
+    await fetchProfiles();
+    setStatusMessage(
+      `Saved and activated "${data.profile.input_device}" (Ch ${data.profile.channel} · ${(data.profile.input_latency_ms + data.profile.output_latency_ms).toFixed(1)} ms round-trip).`,
+    );
+  };
+
+  const handleActivateProfile = async (profile: DeviceProfile) => {
+    const res = await fetch(`/api/device-profiles/${profile.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ setActive: true }),
+    });
+    if (!res.ok) return;
+    await fetchProfiles();
+    setStatusMessage(`Activated DeviceProfile "${profile.input_device}".`);
+  };
+
+  const handleDeleteProfile = async (id: string) => {
+    const res = await fetch(`/api/device-profiles/${id}`, { method: "DELETE" });
+    if (!res.ok) return;
+    await fetchProfiles();
+  };
+
+  const normalizedMeter = Math.max(0, Math.min(1, (meter.rmsDb + 60) / 60));
+  const litBars = Math.round(normalizedMeter * METER_BARS);
 
   return (
     <div className="flex flex-col gap-7">
@@ -89,93 +329,723 @@ export default function AudioAndSettingsPage() {
           Audio &amp; Settings
         </h1>
         <p
-          className="m-0 mt-1 max-w-[65ch] text-sm"
+          className="m-0 mt-1 max-w-[68ch] text-sm"
           style={{ color: "var(--studio-ink-secondary)" }}
         >
-          Configure your dry-DI USB interface profile, verify local SQLite and
-          OPFS storage, and check local ML worker connectivity.
+          Configure your USB audio interface dry-DI channel, monitor live gain
+          without browser DSP processing, and run loopback click-detection
+          latency calibration persisted per DeviceProfile.
         </p>
       </header>
 
+      {/* Why Dry DI is Recommended Callout */}
+      <aside
+        aria-label="Dry DI signal guidance"
+        className="flex items-start gap-3 rounded-xl p-4"
+        style={{
+          backgroundColor: "var(--studio-rail)",
+          border: "1px solid var(--studio-border-strong)",
+        }}
+      >
+        <Info
+          aria-hidden="true"
+          className="mt-0.5 h-4 w-4 shrink-0"
+          style={{ color: "var(--studio-primary-text)" }}
+        />
+        <div className="text-xs leading-relaxed">
+          <p className="m-0 font-semibold">
+            Why Guitar Home recommends a Dry DI signal
+          </p>
+          <p
+            className="m-0 mt-1"
+            style={{ color: "var(--studio-ink-secondary)" }}
+          >
+            Distorted amp, overdrive pedal, or wet cab signals add dense
+            upper harmonics, intermodulation, and heavy compression that blur
+            pick attacks and degrade real-time pitch and onset detection. Route
+            your guitar&apos;s clean instrument-level DI input (e.g., interface
+            Ch 1–4) into Guitar Home with browser{" "}
+            <code>echoCancellation</code>, <code>noiseSuppression</code>, and{" "}
+            <code>autoGainControl</code> disabled, and monitor your amp tone
+            via your interface&apos;s hardware direct monitor or split output.
+          </p>
+        </div>
+      </aside>
+
+      {statusMessage ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="settings-status"
+          className="rounded-lg px-3.5 py-2.5 text-xs"
+          style={{
+            backgroundColor: "var(--studio-accent-soft)",
+            border: "1px solid var(--studio-accent)",
+            color: "var(--studio-ink)",
+          }}
+        >
+          {statusMessage}
+        </div>
+      ) : null}
+
+      {errorMessage ? (
+        <div
+          role="alert"
+          data-testid="settings-error"
+          className="rounded-lg px-3.5 py-2.5 text-xs"
+          style={{
+            backgroundColor: "oklch(0.22 0.08 25)",
+            border: "1px solid var(--studio-danger)",
+            color: "var(--studio-ink)",
+          }}
+        >
+          {errorMessage}
+        </div>
+      ) : null}
+
       <div className="grid gap-5 lg:grid-cols-2">
-        {/* DeviceProfile selection */}
+        {/* Dry-DI USB Audio Interface Selector & Live Meter */}
         <section
+          aria-label="Dry DI input setup"
+          className="flex flex-col gap-4 rounded-xl p-5"
+          style={{
+            backgroundColor: "var(--studio-surface)",
+            border: "1px solid var(--studio-border)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Cable
+                aria-hidden="true"
+                className="h-4 w-4"
+                style={{ color: "var(--studio-primary-text)" }}
+              />
+              <h2 className="m-0 text-sm font-semibold">
+                USB Interface Dry-DI Input
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => void scanDevices(true)}
+              data-testid="scan-audio-devices"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink-secondary)",
+              }}
+            >
+              <RefreshCw aria-hidden="true" className="h-3 w-3" />
+              <span>Scan Interfaces</span>
+            </button>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="di-device-select"
+                className="text-xs"
+                style={{ color: "var(--studio-ink-secondary)" }}
+              >
+                Input Device
+              </label>
+              <select
+                id="di-device-select"
+                data-testid="di-device-select"
+                value={selectedDeviceId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedDeviceId(id);
+                  const found = inputDevices.find((d) => d.deviceId === id);
+                  if (found?.label) setProfileDeviceName(found.label);
+                }}
+                className="h-9 rounded-md px-2.5 text-xs"
+                style={{
+                  backgroundColor: "var(--studio-rail)",
+                  border: "1px solid var(--studio-border-strong)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                {inputDevices.length === 0 ? (
+                  <option value="default">Default System Audio Input</option>
+                ) : (
+                  inputDevices.map((dev) => (
+                    <option key={dev.deviceId} value={dev.deviceId}>
+                      {dev.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="di-channel-select"
+                className="text-xs"
+                style={{ color: "var(--studio-ink-secondary)" }}
+              >
+                Mono DI Channel
+              </label>
+              <select
+                id="di-channel-select"
+                data-testid="di-channel-select"
+                value={selectedChannel}
+                onChange={(e) => handleChannelChange(Number(e.target.value))}
+                className="h-9 rounded-md px-2.5 text-xs"
+                style={{
+                  backgroundColor: "var(--studio-rail)",
+                  border: "1px solid var(--studio-border-strong)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                <option value={1}>Channel 1 (Mono DI)</option>
+                <option value={2}>Channel 2 (Mono DI)</option>
+                <option value={3}>Channel 3 (Mono DI)</option>
+                <option value={4}>Channel 4 (Mono DI)</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Arm button + Direct Monitoring toggle */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => void handleArmToggle()}
+              aria-pressed={isArmed}
+              data-testid="arm-di-button"
+              className="inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-xs font-medium"
+              style={{
+                backgroundColor: isArmed
+                  ? "var(--studio-danger)"
+                  : "var(--studio-primary)",
+                color: "#ffffff",
+              }}
+            >
+              {isArmed ? (
+                <>
+                  <MicOff aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>Disarm DI Input</span>
+                </>
+              ) : (
+                <>
+                  <Mic aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>Arm Dry-DI Input</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDirectMonitorToggle}
+              aria-pressed={directMonitor}
+              data-testid="direct-monitor-toggle"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+              style={{
+                backgroundColor: directMonitor
+                  ? "var(--studio-accent-soft)"
+                  : "var(--studio-rail)",
+                border: `1px solid ${
+                  directMonitor
+                    ? "var(--studio-accent)"
+                    : "var(--studio-border-strong)"
+                }`,
+                color: directMonitor
+                  ? "var(--studio-accent)"
+                  : "var(--studio-ink-secondary)",
+              }}
+            >
+              <Headphones aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Direct Monitor: {directMonitor ? "On" : "Off"}</span>
+            </button>
+          </div>
+
+          {/* Live input gain meter + clipping indicator */}
+          <div
+            className="flex flex-col gap-2.5 rounded-lg p-3.5"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: `1px solid ${
+                clipLatched || meter.clipping
+                  ? "var(--studio-danger)"
+                  : "var(--studio-border)"
+              }`,
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-mono">
+                RMS {meter.rmsDb.toFixed(1)} dBFS · Peak{" "}
+                {meter.peakDb.toFixed(1)} dBFS
+              </span>
+              {clipLatched || meter.clipping ? (
+                <button
+                  type="button"
+                  onClick={() => setClipLatched(false)}
+                  data-testid="clip-indicator"
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: "var(--studio-danger)",
+                    color: "#ffffff",
+                  }}
+                >
+                  <AlertTriangle aria-hidden="true" className="h-3 w-3" />
+                  <span>CLIP (Reset)</span>
+                </button>
+              ) : (
+                <span
+                  className="font-mono text-[11px]"
+                  style={{ color: "var(--studio-success)" }}
+                >
+                  HEADROOM OK
+                </span>
+              )}
+            </div>
+
+            <div
+              className="flex items-center gap-1"
+              aria-label={`Dry DI input meter ${meter.rmsDb} dBFS`}
+            >
+              {Array.from({ length: METER_BARS }, (_, i) => {
+                const active = i < litBars;
+                const color =
+                  i >= 21
+                    ? "var(--studio-danger)"
+                    : i >= 16
+                      ? "var(--studio-warning)"
+                      : "var(--studio-success)";
+                return (
+                  <span
+                    key={i}
+                    className="h-4 flex-1 rounded-[2px]"
+                    style={{
+                      backgroundColor: active
+                        ? color
+                        : "var(--studio-surface)",
+                    }}
+                  />
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-3 pt-1">
+              <label
+                htmlFor="di-input-gain"
+                className="shrink-0 text-xs"
+                style={{ color: "var(--studio-ink-secondary)" }}
+              >
+                Input Trim
+              </label>
+              <input
+                id="di-input-gain"
+                type="range"
+                min={0.25}
+                max={3}
+                step={0.05}
+                value={inputGain}
+                onChange={(e) => handleGainChange(Number(e.target.value))}
+                className="studio-range"
+              />
+              <span className="w-12 text-right font-mono text-xs tabular-nums">
+                {Math.round(inputGain * 100)}%
+              </span>
+            </div>
+          </div>
+
+          {/* Raw DSP bypass verification */}
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+            <span
+              className="rounded px-2 py-1"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color:
+                  constraintStatus?.echoCancellation === false
+                    ? "var(--studio-success)"
+                    : "var(--studio-ink-muted)",
+              }}
+            >
+              echoCancellation: {String(constraintStatus?.echoCancellation ?? false)}
+            </span>
+            <span
+              className="rounded px-2 py-1"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color:
+                  constraintStatus?.noiseSuppression === false
+                    ? "var(--studio-success)"
+                    : "var(--studio-ink-muted)",
+              }}
+            >
+              noiseSuppression: {String(constraintStatus?.noiseSuppression ?? false)}
+            </span>
+            <span
+              className="rounded px-2 py-1"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color:
+                  constraintStatus?.autoGainControl === false
+                    ? "var(--studio-success)"
+                    : "var(--studio-ink-muted)",
+              }}
+            >
+              autoGainControl: {String(constraintStatus?.autoGainControl ?? false)}
+            </span>
+          </div>
+        </section>
+
+        {/* Guided Loopback / Click-Detection Latency Calibration Wizard */}
+        <section
+          aria-label="Latency calibration wizard"
+          data-testid="latency-calibration-wizard"
+          className="flex flex-col gap-4 rounded-xl p-5"
+          style={{
+            backgroundColor: "var(--studio-surface)",
+            border: "1px solid var(--studio-border)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Activity
+                aria-hidden="true"
+                className="h-4 w-4"
+                style={{ color: "var(--studio-accent)" }}
+              />
+              <h2 className="m-0 text-sm font-semibold">
+                Loopback Latency Calibration Wizard
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshDiagnostics()}
+              className="rounded-md px-2 py-1 font-mono text-[11px]"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink-secondary)",
+              }}
+            >
+              Read AudioContext
+            </button>
+          </div>
+
+          {/* Browser-reported AudioContext latency metrics */}
+          <div
+            data-testid="browser-audio-latency"
+            className="grid grid-cols-3 gap-2 rounded-lg p-3 font-mono text-xs"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+            }}
+          >
+            <div>
+              <div
+                className="text-[10px] uppercase"
+                style={{ color: "var(--studio-ink-muted)" }}
+              >
+                baseLatency
+              </div>
+              <div className="mt-0.5 tabular-nums">
+                {audioDiag ? `${audioDiag.baseLatencyMs.toFixed(2)} ms` : "—"}
+              </div>
+            </div>
+            <div>
+              <div
+                className="text-[10px] uppercase"
+                style={{ color: "var(--studio-ink-muted)" }}
+              >
+                outputLatency
+              </div>
+              <div className="mt-0.5 tabular-nums">
+                {audioDiag ? `${audioDiag.outputLatencyMs.toFixed(2)} ms` : "—"}
+              </div>
+            </div>
+            <div>
+              <div
+                className="text-[10px] uppercase"
+                style={{ color: "var(--studio-ink-muted)" }}
+              >
+                Sample Rate
+              </div>
+              <div className="mt-0.5 tabular-nums">
+                {audioDiag
+                  ? `${(audioDiag.sampleRate / 1000).toFixed(1)} kHz`
+                  : "—"}
+              </div>
+            </div>
+          </div>
+
+          {/* Step 1: Mode & instructions */}
+          <div className="flex flex-col gap-2">
+            <label
+              htmlFor="calibration-mode"
+              className="text-xs font-medium"
+              style={{ color: "var(--studio-ink-secondary)" }}
+            >
+              1. Calibration Probe Mode
+            </label>
+            <select
+              id="calibration-mode"
+              data-testid="calibration-mode-select"
+              value={calibrationMode}
+              onChange={(e) =>
+                setCalibrationMode(e.target.value as "hardware" | "simulated")
+              }
+              className="h-9 rounded-md px-2.5 text-xs"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border-strong)",
+                color: "var(--studio-ink)",
+              }}
+            >
+              <option value="hardware">
+                Hardware Loopback / Acoustic Click-Detection (Armed Interface)
+              </option>
+              <option value="simulated">
+                Loopback Pipeline Verification (No Patch Cable)
+              </option>
+            </select>
+            <p
+              className="m-0 text-xs leading-relaxed"
+              style={{ color: "var(--studio-ink-muted)" }}
+            >
+              {calibrationMode === "hardware"
+                ? "Connect an interface output to your dry-DI input (or hold headphones near a mic), arm the input on the left, then run the 6-click chirp train."
+                : "Runs the exact 6-click chirp train through the matched-filter cross-correlation detector anchored to your browser's reported AudioContext latency."}
+            </p>
+          </div>
+
+          {/* Step 2: Run probe */}
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void handleRunCalibration()}
+              disabled={isCalibrating}
+              data-testid="run-calibration-btn"
+              className="inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--studio-accent-soft)",
+                border: "1px solid var(--studio-accent)",
+                color: "var(--studio-accent)",
+              }}
+            >
+              <Activity aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>
+                {isCalibrating
+                  ? "Measuring Click Train..."
+                  : "2. Run Click-Detection Calibration"}
+              </span>
+            </button>
+
+            {calibrationResult &&
+            calibrationResult.measurement.validClickCount > 0 ? (
+              <span
+                data-testid="calibration-result-badge"
+                className="inline-flex items-center gap-1.5 font-mono text-xs"
+                style={{ color: "var(--studio-success)" }}
+              >
+                <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />
+                {calibrationResult.measurement.roundTripMs} ms (
+                {calibrationResult.measurement.validClickCount}/6 clicks)
+              </span>
+            ) : null}
+          </div>
+
+          {/* Step 3: Name & persist DeviceProfile to SQLite */}
+          <div
+            className="flex flex-col gap-3 rounded-lg p-3.5"
+            style={{
+              backgroundColor: "var(--studio-rail)",
+              border: "1px solid var(--studio-border)",
+            }}
+          >
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="profile-device-name"
+                className="text-xs"
+                style={{ color: "var(--studio-ink-secondary)" }}
+              >
+                3. DeviceProfile Name
+              </label>
+              <input
+                id="profile-device-name"
+                data-testid="profile-device-name"
+                type="text"
+                value={profileDeviceName}
+                onChange={(e) => setProfileDeviceName(e.target.value)}
+                className="h-8 rounded-md px-2.5 text-xs"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: "1px solid var(--studio-border-strong)",
+                  color: "var(--studio-ink)",
+                }}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="input-latency-ms"
+                  className="font-mono text-[11px]"
+                  style={{ color: "var(--studio-ink-secondary)" }}
+                >
+                  input_latency_ms
+                </label>
+                <input
+                  id="input-latency-ms"
+                  data-testid="input-latency-ms"
+                  type="number"
+                  min={0}
+                  max={500}
+                  step={0.1}
+                  value={inputLatencyDraft}
+                  onChange={(e) => setInputLatencyDraft(Number(e.target.value))}
+                  className="h-8 rounded-md px-2.5 font-mono text-xs tabular-nums"
+                  style={{
+                    backgroundColor: "var(--studio-well)",
+                    border: "1px solid var(--studio-border)",
+                    color: "var(--studio-ink)",
+                  }}
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="output-latency-ms"
+                  className="font-mono text-[11px]"
+                  style={{ color: "var(--studio-ink-secondary)" }}
+                >
+                  output_latency_ms
+                </label>
+                <input
+                  id="output-latency-ms"
+                  data-testid="output-latency-ms"
+                  type="number"
+                  min={0}
+                  max={500}
+                  step={0.1}
+                  value={outputLatencyDraft}
+                  onChange={(e) =>
+                    setOutputLatencyDraft(Number(e.target.value))
+                  }
+                  className="h-8 rounded-md px-2.5 font-mono text-xs tabular-nums"
+                  style={{
+                    backgroundColor: "var(--studio-well)",
+                    border: "1px solid var(--studio-border)",
+                    color: "var(--studio-ink)",
+                  }}
+                />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleSaveDeviceProfile()}
+              data-testid="save-device-profile-btn"
+              className="h-9 rounded-lg px-3.5 text-xs font-medium"
+              style={{
+                backgroundColor: "var(--studio-primary)",
+                color: "var(--studio-primary-fg)",
+              }}
+            >
+              Save &amp; Activate Calibrated DeviceProfile
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Bottom Row: Saved DeviceProfiles (SQLite) + System Diagnostics */}
+      <div className="grid gap-5 lg:grid-cols-2">
+        <section
+          aria-label="Saved device profiles"
+          data-testid="saved-device-profiles"
           className="rounded-xl p-5"
           style={{
             backgroundColor: "var(--studio-surface)",
             border: "1px solid var(--studio-border)",
           }}
         >
-          <div className="mb-3 flex items-center gap-2">
-            <Cable
-              aria-hidden="true"
-              className="h-4 w-4"
-              style={{ color: "var(--studio-primary-text)" }}
-            />
+          <div className="mb-3 flex items-center justify-between gap-2">
             <h2 className="m-0 text-sm font-semibold">
-              Active DeviceProfile (Dry DI)
+              Saved DeviceProfiles ({profiles.length})
             </h2>
+            {activeDeviceProfile ? (
+              <span
+                className="font-mono text-[11px]"
+                style={{ color: "var(--studio-success)" }}
+              >
+                Active: {activeDeviceProfile.inputDevice}
+              </span>
+            ) : null}
           </div>
-          <p
-            className="m-0 mb-4 text-xs leading-relaxed"
-            style={{ color: "var(--studio-ink-secondary)" }}
-          >
-            Select a device profile to update the persistent transport badge.
-            Full Web Audio device enumeration and loopback latency calibration
-            land in Milestone 1.
-          </p>
 
-          <div className="flex flex-col gap-2">
-            {SAMPLE_PROFILES.map((profile) => {
-              const selected = activeDeviceProfile?.id === profile.id;
-              const roundTrip = Number(
-                (profile.inputLatencyMs + profile.outputLatencyMs).toFixed(1),
-              );
-              return (
-                <button
-                  key={profile.id}
-                  type="button"
-                  onClick={() => setActiveDeviceProfile(profile)}
-                  aria-pressed={selected}
-                  className="flex items-center justify-between gap-3 rounded-lg px-3.5 py-2.5 text-left transition-colors duration-150"
-                  style={{
-                    backgroundColor: selected
-                      ? "var(--studio-surface-hover)"
-                      : "var(--studio-rail)",
-                    border: `1px solid ${
-                      selected
-                        ? "var(--studio-primary-text)"
-                        : "var(--studio-border)"
-                    }`,
-                  }}
-                >
-                  <div>
-                    <div className="text-xs font-medium">
-                      {profile.inputDevice}
-                    </div>
-                    <div
-                      className="font-mono text-[11px]"
-                      style={{ color: "var(--studio-ink-muted)" }}
-                    >
-                      Channel {profile.channel} · In {profile.inputLatencyMs}ms
-                      / Out {profile.outputLatencyMs}ms
-                    </div>
-                  </div>
-                  <span
-                    className="font-mono text-xs tabular-nums"
+          {profiles.length === 0 ? (
+            <p
+              className="m-0 text-xs"
+              style={{ color: "var(--studio-ink-muted)" }}
+            >
+              No calibrated DeviceProfiles saved in SQLite yet. Run the
+              calibration wizard above and save to persist across sessions.
+            </p>
+          ) : (
+            <ul className="m-0 flex list-none flex-col gap-2 p-0">
+              {profiles.map((profile) => {
+                const selected = profile.id === activeProfileId;
+                const roundTrip = Number(
+                  (
+                    profile.input_latency_ms + profile.output_latency_ms
+                  ).toFixed(1),
+                );
+                return (
+                  <li
+                    key={profile.id}
+                    data-testid={`device-profile-row-${profile.id}`}
+                    className="flex items-center justify-between gap-2 rounded-lg px-3.5 py-2.5"
                     style={{
-                      color:
-                        roundTrip > 0
-                          ? "var(--studio-success)"
-                          : "var(--studio-ink-muted)",
+                      backgroundColor: selected
+                        ? "var(--studio-surface-hover)"
+                        : "var(--studio-rail)",
+                      border: `1px solid ${
+                        selected
+                          ? "var(--studio-primary-text)"
+                          : "var(--studio-border)"
+                      }`,
                     }}
                   >
-                    {roundTrip > 0 ? `${roundTrip} ms` : "Uncalibrated"}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleActivateProfile(profile)}
+                      aria-pressed={selected}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="truncate text-xs font-medium">
+                        {profile.input_device}
+                      </div>
+                      <div
+                        className="font-mono text-[11px] tabular-nums"
+                        style={{ color: "var(--studio-ink-muted)" }}
+                      >
+                        Ch {profile.channel} · In {profile.input_latency_ms}ms /
+                        Out {profile.output_latency_ms}ms · RT {roundTrip}ms
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteProfile(profile.id)}
+                      aria-label={`Delete DeviceProfile ${profile.input_device}`}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded"
+                      style={{
+                        backgroundColor: "var(--studio-well)",
+                        color: "var(--studio-ink-muted)",
+                      }}
+                    >
+                      <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </section>
 
         {/* System Diagnostics */}

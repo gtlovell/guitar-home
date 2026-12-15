@@ -712,6 +712,16 @@ export class GuitarHomeRepository {
           [sessionId],
         )
         .map((r) => AttemptSchema.parse(r)),
+    listByTarget: (
+      targetType: Attempt["target_type"],
+      targetId: string,
+    ): Attempt[] =>
+      this.db
+        .query<Row>(
+          "SELECT * FROM attempts WHERE target_type = ? AND target_id = ? ORDER BY created_at DESC",
+          [targetType, targetId],
+        )
+        .map((r) => AttemptSchema.parse(r)),
     update: (input: Attempt): Attempt => {
       const v = AttemptSchema.parse(input);
       this.db.run(

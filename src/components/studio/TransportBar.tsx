@@ -40,6 +40,7 @@ export function TransportBar() {
   const bpm = useTransportStore((s) => s.bpm);
   const currentBeat = useTransportStore((s) => s.currentBeat);
   const inputLevelDb = useTransportStore((s) => s.inputLevelDb);
+  const inputClipping = useTransportStore((s) => s.inputClipping);
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
 
   const togglePlay = useTransportStore((s) => s.togglePlay);
@@ -306,6 +307,36 @@ export function TransportBar() {
             >
               {speed}%
             </span>
+            <button
+              type="button"
+              onClick={() => setSpeed(speed === 60 ? 100 : 60)}
+              aria-label={
+                speed === 60
+                  ? "Reset playback speed to 100%"
+                  : "Set playback speed to 60% practice preset"
+              }
+              aria-pressed={speed === 60}
+              data-testid="transport-speed-60"
+              title="Toggle 60% pitch-preserved practice speed"
+              className="inline-flex h-7 items-center rounded-md px-1.5 font-mono text-[11px] font-medium transition-colors duration-150"
+              style={{
+                backgroundColor:
+                  speed === 60
+                    ? "var(--studio-primary)"
+                    : "var(--studio-surface)",
+                border: `1px solid ${
+                  speed === 60
+                    ? "var(--studio-primary)"
+                    : "var(--studio-border)"
+                }`,
+                color:
+                  speed === 60
+                    ? "var(--studio-primary-fg)"
+                    : "var(--studio-ink-secondary)",
+              }}
+            >
+              60%
+            </button>
           </div>
 
           {/* Metronome toggle + beat LEDs */}
@@ -354,19 +385,25 @@ export function TransportBar() {
 
           {/* Live DI input level meter */}
           <div
-            aria-label={`Dry DI input level ${inputLevelDb} dB`}
+            aria-label={`Dry DI input level ${inputLevelDb} dB${inputClipping ? " (clipping)" : ""}`}
             data-testid="transport-input-meter"
             className="hidden items-center gap-1.5 rounded-md px-2 py-1.5 sm:flex"
             style={{
               backgroundColor: "var(--studio-well)",
-              border: "1px solid var(--studio-border)",
+              border: `1px solid ${
+                inputClipping ? "var(--studio-danger)" : "var(--studio-border)"
+              }`,
             }}
           >
             <span
               className="font-mono text-[10px] uppercase tracking-wider"
-              style={{ color: "var(--studio-ink-muted)" }}
+              style={{
+                color: inputClipping
+                  ? "var(--studio-danger)"
+                  : "var(--studio-ink-muted)",
+              }}
             >
-              DI
+              {inputClipping ? "CLIP" : "DI"}
             </span>
             <div className="flex items-center gap-0.5" aria-hidden="true">
               {Array.from({ length: METER_SEGMENTS }, (_, idx) => {

@@ -11,10 +11,12 @@ export interface ActiveDeviceProfileSummary {
 export type MlWorkerConnectionState = "checking" | "connected" | "offline";
 
 export interface TransportState {
+  activeSongId: string | null;
   activeTrackTitle: string;
   activeTrackMeta: string;
   isPlaying: boolean;
   currentTime: number;
+  seekNonce: number;
   duration: number;
   speed: number; // 25..100 integer percent
   loopEnabled: boolean;
@@ -24,6 +26,10 @@ export interface TransportState {
   bpm: number;
   currentBeat: number; // 1..4
   inputLevelDb: number; // -60..0
+  inputClipping: boolean;
+  hasLoadedAudio: boolean;
+  timeStretchReady: boolean;
+  isRecordingTake: boolean;
   activeDeviceProfile: ActiveDeviceProfileSummary | null;
   mlWorkerStatus: MlWorkerConnectionState;
   mlWorkerUrl: string;
@@ -34,37 +40,49 @@ export interface TransportState {
   seek: (seconds: number) => void;
   scrubBy: (deltaSeconds: number) => void;
   advanceTime: (deltaRealSeconds: number) => void;
+  syncAudioTime: (seconds: number) => void;
   setSpeed: (percent: number) => void;
   toggleLoop: () => void;
+  setLoopEnabled: (enabled: boolean) => void;
   setLoopStartAtPlayhead: () => void;
   setLoopEndAtPlayhead: () => void;
   setLoopBounds: (start: number, end: number) => void;
   toggleMetronome: () => void;
   setBpm: (bpm: number) => void;
   setInputLevelDb: (db: number) => void;
+  setInputClipping: (clipping: boolean) => void;
+  setAudioEngineStatus: (status: {
+    hasLoadedAudio: boolean;
+    timeStretchReady?: boolean;
+  }) => void;
+  setRecordingTake: (recording: boolean) => void;
   setActiveDeviceProfile: (profile: ActiveDeviceProfileSummary | null) => void;
   setMlWorkerState: (status: MlWorkerConnectionState, url?: string) => void;
   loadTrack: (track: {
+    songId?: string | null;
     title: string;
     meta: string;
     duration: number;
     bpm: number;
+    hasLoadedAudio?: boolean;
   }) => void;
   resetTransport: () => void;
 }
 
 const DEFAULT_DURATION = 180;
-const MIN_LOOP_SPAN_SECONDS = 0.5;
+const MIN_LOOP_SPAN_SECONDS = 0.25;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
 const INITIAL_STATE = {
+  activeSongId: null as string | null,
   activeTrackTitle: "D Dorian Legato & Singing Bend Study",
   activeTrackMeta: "108 BPM · 4/4 · D Dorian",
   isPlaying: false,
   currentTime: 0,
+  seekNonce: 0,
   duration: DEFAULT_DURATION,
   speed: 100,
   loopEnabled: false,
@@ -74,6 +92,10 @@ const INITIAL_STATE = {
   bpm: 108,
   currentBeat: 1,
   inputLevelDb: -60,
+  inputClipping: false,
+  hasLoadedAudio: false,
+  timeStretchReady: false,
+  isRecordingTake: false,
   activeDeviceProfile: {
     id: "dev-default-usb",
     inputDevice: "USB DI (Uncalibrated)",
@@ -103,6 +125,7 @@ export const useTransportStore = create<TransportState>((set) => ({
       const beatIndex = Math.floor(nextTime * beatsPerSecond) % 4;
       return {
         currentTime: nextTime,
+        seekNonce: state.seekNonce + 1,
         currentBeat: beatIndex + 1,
       };
     }),
@@ -114,6 +137,7 @@ export const useTransportStore = create<TransportState>((set) => ({
       const beatIndex = Math.floor(nextTime * beatsPerSecond) % 4;
       return {
         currentTime: nextTime,
+        seekNonce: state.seekNonce + 1,
         currentBeat: beatIndex + 1,
       };
     }),
@@ -146,6 +170,17 @@ export const useTransportStore = create<TransportState>((set) => ({
       };
     }),
 
+  syncAudioTime: (seconds) =>
+    set((state) => {
+      const nextTime = clamp(seconds, 0, state.duration);
+      const beatsPerSecond = state.bpm / 60;
+      const beatIndex = Math.floor(nextTime * beatsPerSecond) % 4;
+      return {
+        currentTime: nextTime,
+        currentBeat: beatIndex + 1,
+      };
+    }),
+
   setSpeed: (percent) =>
     set({
       speed: Math.round(clamp(percent, 25, 100)),
@@ -155,6 +190,8 @@ export const useTransportStore = create<TransportState>((set) => ({
     set((state) => ({
       loopEnabled: !state.loopEnabled,
     })),
+
+  setLoopEnabled: (enabled) => set({ loopEnabled: enabled }),
 
   setLoopStartAtPlayhead: () =>
     set((state) => {
@@ -184,7 +221,11 @@ export const useTransportStore = create<TransportState>((set) => ({
 
   setLoopBounds: (start, end) =>
     set((state) => {
-      const clampedStart = clamp(start, 0, Math.max(0, state.duration - MIN_LOOP_SPAN_SECONDS));
+      const clampedStart = clamp(
+        start,
+        0,
+        Math.max(0, state.duration - MIN_LOOP_SPAN_SECONDS),
+      );
       const clampedEnd = clamp(
         end,
         Math.min(state.duration, clampedStart + MIN_LOOP_SPAN_SECONDS),
@@ -211,6 +252,19 @@ export const useTransportStore = create<TransportState>((set) => ({
       inputLevelDb: clamp(db, -60, 0),
     }),
 
+  setInputClipping: (clipping) => set({ inputClipping: clipping }),
+
+  setAudioEngineStatus: (status) =>
+    set((state) => ({
+      hasLoadedAudio: status.hasLoadedAudio,
+      timeStretchReady:
+        status.timeStretchReady !== undefined
+          ? status.timeStretchReady
+          : state.timeStretchReady,
+    })),
+
+  setRecordingTake: (recording) => set({ isRecordingTake: recording }),
+
   setActiveDeviceProfile: (profile) => set({ activeDeviceProfile: profile }),
 
   setMlWorkerState: (status, url) =>
@@ -220,16 +274,22 @@ export const useTransportStore = create<TransportState>((set) => ({
     })),
 
   loadTrack: (track) =>
-    set({
-      activeTrackTitle: track.title,
-      activeTrackMeta: track.meta,
-      duration: Math.max(1, track.duration),
-      bpm: Math.round(clamp(track.bpm, 30, 300)),
-      currentTime: 0,
-      loopStart: 0,
-      loopEnd: Math.min(16, Math.max(1, track.duration)),
-      isPlaying: false,
-      currentBeat: 1,
+    set((state) => {
+      const safeDuration = Math.max(0.5, track.duration);
+      return {
+        activeSongId: track.songId ?? null,
+        activeTrackTitle: track.title,
+        activeTrackMeta: track.meta,
+        duration: safeDuration,
+        bpm: Math.round(clamp(track.bpm, 30, 300)),
+        currentTime: 0,
+        seekNonce: state.seekNonce + 1,
+        loopStart: 0,
+        loopEnd: Number(Math.min(16, safeDuration).toFixed(2)),
+        isPlaying: false,
+        currentBeat: 1,
+        hasLoadedAudio: track.hasLoadedAudio ?? false,
+      };
     }),
 
   resetTransport: () => set({ ...INITIAL_STATE }),
@@ -240,4 +300,12 @@ export function formatTimecode(seconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+export function formatPreciseTimecode(seconds: number): string {
+  const safe = Math.max(0, seconds);
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const tenths = Math.floor((safe - Math.floor(safe)) * 10);
+  return `${mins}:${secs.toString().padStart(2, "0")}.${tenths}`;
 }

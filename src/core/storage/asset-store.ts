@@ -10,6 +10,7 @@ export interface AssetMetadata {
   contentType?: string;
   sizeBytes?: number;
   updatedAt?: string;
+  custom?: Record<string, string>;
 }
 
 export interface StoredAsset {
