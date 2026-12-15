@@ -32,9 +32,24 @@ export interface FretboardNoteMarker {
 export interface FretboardHeatmapCell {
   string: number;
   fret: number;
-  role: "root" | "chord_tone" | "tension" | "scale" | "avoid";
+  role:
+    | "root"
+    | "chord_tone"
+    | "tension"
+    | "pentatonic"
+    | "blue_note"
+    | "bend_target"
+    | "scale"
+    | "avoid";
   intensity?: number; // 0..1
   label?: string;
+  isHotZone?: boolean;
+}
+
+export interface FretboardHotZoneRange {
+  minFret: number;
+  maxFret: number;
+  allowedStrings?: readonly number[];
 }
 
 export interface FretboardLivePitchOverlay {
@@ -71,6 +86,7 @@ export interface FretboardProps {
   activeNotes?: readonly FretboardNoteMarker[];
   upcomingNotes?: readonly FretboardNoteMarker[];
   heatmapLayer?: readonly FretboardHeatmapCell[];
+  hotZoneRange?: FretboardHotZoneRange | null;
   livePitchOverlay?: FretboardLivePitchOverlay | null;
   noteErrorOverlay?: readonly FretboardNoteErrorMarker[];
   selectedNoteId?: string | null;
@@ -102,6 +118,21 @@ const HEATMAP_PALETTE: Record<
     fill: "var(--studio-primary)",
     stroke: "var(--studio-primary)",
     text: "var(--studio-primary-fg)",
+  },
+  pentatonic: {
+    fill: "oklch(0.32 0.04 235)",
+    stroke: "oklch(0.58 0.08 235)",
+    text: "oklch(0.92 0.02 235)",
+  },
+  blue_note: {
+    fill: "oklch(0.56 0.16 295)",
+    stroke: "oklch(0.75 0.16 295)",
+    text: "oklch(0.98 0 0)",
+  },
+  bend_target: {
+    fill: "var(--studio-warning)",
+    stroke: "oklch(0.92 0.12 85)",
+    text: "oklch(0.12 0 0)",
   },
   scale: {
     fill: "var(--studio-surface-hover)",
@@ -186,6 +217,7 @@ export function Fretboard({
   activeNotes = [],
   upcomingNotes = [],
   heatmapLayer = [],
+  hotZoneRange = null,
   livePitchOverlay = null,
   noteErrorOverlay = [],
   selectedNoteId = null,
@@ -221,19 +253,20 @@ export function Fretboard({
 
   const fretWireX = (fret: number): number => {
     const norm = wireNormalized.get(fret) ?? 0;
-    return leftPad + norm * boardW;
+    return Number((leftPad + norm * boardW).toFixed(2));
   };
 
   const fretCenterX = (fret: number): number => {
     if (fret <= 0) {
-      return leftPad - 15;
+      return Number((leftPad - 15).toFixed(2));
     }
     const prevX = fretWireX(Math.max(safeStart, fret - 1));
     const curX = fretWireX(fret);
-    return (prevX + curX) / 2;
+    return Number(((prevX + curX) / 2).toFixed(2));
   };
 
-  const stringY = (str: number): number => topPad + (str - 1) * stringGap;
+  const stringY = (str: number): number =>
+    Number((topPad + (str - 1) * stringGap).toFixed(2));
 
   // Map live DI pitch to fretboard positions anchored near active/upcoming hand position
   const livePitchPositions = useMemo(() => {
@@ -331,40 +364,92 @@ export function Fretboard({
           className="flex flex-wrap items-center gap-3 text-[11px]"
           style={{ color: "var(--studio-ink-secondary)" }}
         >
-          <span className="flex items-center gap-1.5">
-            <span
-              className="h-2.5 w-2.5 rounded-full"
-              style={{ backgroundColor: "var(--studio-primary)" }}
-            />
-            <span>Active (L/R)</span>
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span
-              className="h-2.5 w-2.5 rounded-full border border-dashed"
-              style={{
-                borderColor: "var(--studio-accent)",
-                backgroundColor: "var(--studio-accent-soft)",
-              }}
-            />
-            <span>Upcoming</span>
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span
-              className="h-2.5 w-2.5 rounded-full border border-dashed"
-              style={{
-                borderColor: "var(--studio-warning)",
-                backgroundColor: "transparent",
-              }}
-            />
-            <span>Uncertain (?)</span>
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span
-              className="h-2.5 w-2.5 rounded-full"
-              style={{ backgroundColor: "var(--studio-success)" }}
-            />
-            <span>Live DI</span>
-          </span>
+          {heatmapLayer.length > 0 ? (
+            <>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: "var(--studio-success)" }}
+                />
+                <span>Root</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: "var(--studio-accent)" }}
+                />
+                <span>3rd/5th/7th</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: "var(--studio-primary)" }}
+                />
+                <span>Extension</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: "oklch(0.56 0.16 295)" }}
+                />
+                <span>♭5 Blue</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: "var(--studio-warning)" }}
+                />
+                <span>Bend Target</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-sm border border-dashed"
+                  style={{
+                    borderColor: "var(--studio-primary-text)",
+                    backgroundColor: "oklch(0.68 0.16 48 / 0.12)",
+                  }}
+                />
+                <span>Hot Zone</span>
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: "var(--studio-primary)" }}
+                />
+                <span>Active (L/R)</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full border border-dashed"
+                  style={{
+                    borderColor: "var(--studio-accent)",
+                    backgroundColor: "var(--studio-accent-soft)",
+                  }}
+                />
+                <span>Upcoming</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full border border-dashed"
+                  style={{
+                    borderColor: "var(--studio-warning)",
+                    backgroundColor: "transparent",
+                  }}
+                />
+                <span>Uncertain (?)</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: "var(--studio-success)" }}
+                />
+                <span>Live DI</span>
+              </span>
+            </>
+          )}
         </div>
       </div>
 
@@ -419,7 +504,7 @@ export function Fretboard({
             const x = fretWireX(fret);
             const isNut = fret === 0;
             const prevX = fret > safeStart ? fretWireX(fret - 1) : x;
-            const cx = (prevX + x) / 2;
+            const cx = Number(((prevX + x) / 2).toFixed(2));
 
             return (
               <g key={`fret-${fret}`}>
@@ -576,6 +661,55 @@ export function Fretboard({
               })
             : null}
 
+          {/* LAYER 0.5: Style Hot Zone Frame (M7 position block + allowed strings) */}
+          {hotZoneRange ? (() => {
+            const hzMinFret = Math.max(safeStart, hotZoneRange.minFret);
+            const hzMaxFret = Math.min(safeEnd, hotZoneRange.maxFret);
+            if (hzMaxFret < hzMinFret) return null;
+            const x1 =
+              hzMinFret <= 0
+                ? leftPad - 22
+                : fretWireX(Math.max(safeStart, hzMinFret - 1));
+            const x2 = fretWireX(hzMaxFret);
+            const strs =
+              hotZoneRange.allowedStrings && hotZoneRange.allowedStrings.length > 0
+                ? hotZoneRange.allowedStrings
+                : Array.from({ length: stringCount }, (_, i) => i + 1);
+            const minS = Math.max(1, Math.min(...strs));
+            const maxS = Math.min(stringCount, Math.max(...strs));
+            const y1 = Number((stringY(minS) - stringGap * 0.45).toFixed(2));
+            const y2 = Number((stringY(maxS) + stringGap * 0.45).toFixed(2));
+            const boxW = Number(Math.max(18, x2 - x1).toFixed(2));
+            const boxH = Number(Math.max(18, y2 - y1).toFixed(2));
+            return (
+              <g data-testid="fretboard-hot-zone" pointerEvents="none">
+                <rect
+                  x={x1}
+                  y={y1}
+                  width={boxW}
+                  height={boxH}
+                  rx={6}
+                  fill="oklch(0.68 0.16 48)"
+                  fillOpacity={0.09}
+                  stroke="var(--studio-primary-text)"
+                  strokeOpacity={0.55}
+                  strokeWidth={1.25}
+                  strokeDasharray="5 3"
+                />
+                <text
+                  x={x1 + 6}
+                  y={Math.max(14, y1 - 4)}
+                  fontSize={8.5}
+                  fontWeight={700}
+                  fontFamily="var(--font-mono)"
+                  fill="var(--studio-primary-text)"
+                >
+                  HOT ZONE F{hotZoneRange.minFret}–{hotZoneRange.maxFret}
+                </text>
+              </g>
+            );
+          })() : null}
+
           {/* LAYER 1: Declarative Heatmap Layer (M7 chord-tone heatmaps & scale overlays) */}
           {heatmapLayer
             .filter((cell) => cell.fret >= safeStart && cell.fret <= safeEnd)
@@ -583,28 +717,39 @@ export function Fretboard({
               const cx = fretCenterX(cell.fret);
               const cy = stringY(cell.string);
               const palette = HEATMAP_PALETTE[cell.role];
-              const opacity = Math.max(0.22, Math.min(0.88, cell.intensity ?? 0.6));
+              const opacity = Math.max(0.22, Math.min(0.95, cell.intensity ?? 0.6));
+              const radius = cell.isHotZone ? 10.5 : 8.8;
               return (
                 <g
                   key={`heat-${cell.string}-${cell.fret}-${cell.role}`}
                   data-testid={`fretboard-heatmap-${cell.string}-${cell.fret}`}
+                  data-heatmap-role={cell.role}
                   pointerEvents="none"
                 >
+                  {cell.isHotZone && (cell.role === "root" || cell.role === "chord_tone" || cell.role === "bend_target") ? (
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={radius + 3.2}
+                      fill={palette.fill}
+                      fillOpacity={0.18}
+                    />
+                  ) : null}
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={10.5}
+                    r={radius}
                     fill={palette.fill}
                     fillOpacity={opacity}
                     stroke={palette.stroke}
-                    strokeWidth={1.2}
+                    strokeWidth={cell.isHotZone ? 1.5 : 1.0}
                   />
                   {cell.label ? (
                     <text
                       x={cx}
-                      y={cy + 3.5}
+                      y={cy + 3.2}
                       textAnchor="middle"
-                      fontSize={9}
+                      fontSize={cell.label.length > 2 ? 7.5 : 8.8}
                       fontWeight={700}
                       fontFamily="var(--font-mono)"
                       fill={palette.text}

@@ -78,6 +78,8 @@ export interface PlayabilitySolverOptions {
   capo?: number;
   minFret?: number;
   maxFret?: number;
+  /** Optional subset of allowed guitar strings (1 = high e .. 6 = low E). */
+  allowedStrings?: readonly number[];
   /** Preferred starting hand anchor fret (optional). */
   preferredAnchorFret?: number;
   /** Time window (seconds) in which notes are treated as a simultaneous chord/double-stop. */
@@ -187,15 +189,37 @@ function getCandidatesForSingleNote(
   capo: number,
   minFret: number,
   maxFret: number,
+  allowedStringsSet?: ReadonlySet<number>,
 ): CandidatePlacement[] {
-  let candidates: FretPositionCandidate[] = findFretPositionsForMidi(
-    note.midiPitch,
-    tuning,
-    capo,
-    minFret,
-    maxFret,
+  const filterByAllowed = (list: FretPositionCandidate[]) =>
+    allowedStringsSet && allowedStringsSet.size > 0
+      ? list.filter((c) => allowedStringsSet.has(c.string))
+      : list;
+
+  let candidates: FretPositionCandidate[] = filterByAllowed(
+    findFretPositionsForMidi(note.midiPitch, tuning, capo, minFret, maxFret),
   );
   let wasFolded = false;
+
+  if (candidates.length === 0) {
+    // Try octave shifts that land inside allowedStrings + [minFret, maxFret]
+    for (const shift of [-12, 12, -24, 24]) {
+      const shifted = filterByAllowed(
+        findFretPositionsForMidi(
+          note.midiPitch + shift,
+          tuning,
+          capo,
+          minFret,
+          maxFret,
+        ),
+      );
+      if (shifted.length > 0) {
+        candidates = shifted;
+        wasFolded = true;
+        break;
+      }
+    }
+  }
 
   if (candidates.length === 0) {
     const folded = foldMidiToPlayableRange(
@@ -206,21 +230,21 @@ function getCandidatesForSingleNote(
       maxFret,
     );
     wasFolded = folded.wasFolded;
-    candidates = findFretPositionsForMidi(
-      folded.midiPitch,
-      tuning,
-      capo,
-      minFret,
-      maxFret,
+    candidates = filterByAllowed(
+      findFretPositionsForMidi(folded.midiPitch, tuning, capo, minFret, maxFret),
     );
   }
 
-  // Fallback safety: pick closest string/fret if tuning has exotic gaps
+  // Fallback safety: pick closest allowed string/fret if tuning has exotic gaps
   if (candidates.length === 0) {
-    let bestStr = 1;
+    const allowedList =
+      allowedStringsSet && allowedStringsSet.size > 0
+        ? Array.from(allowedStringsSet).filter((s) => s >= 1 && s <= tuning.length)
+        : Array.from({ length: tuning.length }, (_, idx) => idx + 1);
+    let bestStr = allowedList[0] ?? 1;
     let bestFret = minFret;
     let bestErr = Infinity;
-    for (let s = 1; s <= tuning.length; s += 1) {
+    for (const s of allowedList) {
       const open = stringFretToMidi(s, 0, tuning, capo);
       const rawFret = Math.round(note.midiPitch - open);
       const clampedFret = Math.max(minFret, Math.min(maxFret, rawFret));
@@ -504,6 +528,12 @@ export function solvePlayability(
   const capo = Math.max(0, Math.min(MAX_FRET - 1, Math.floor(options.capo ?? 0)));
   const minFret = Math.max(MIN_FRET, Math.floor(options.minFret ?? MIN_FRET));
   const maxFret = Math.min(MAX_FRET, Math.floor(options.maxFret ?? MAX_FRET));
+  const allowedStringsSet =
+    options.allowedStrings && options.allowedStrings.length > 0
+      ? new Set(
+          options.allowedStrings.filter((s) => s >= 1 && s <= tuning.length),
+        )
+      : undefined;
   const chordWindowSec = Math.max(0.005, options.chordWindowSec ?? 0.03);
   const uncertainThreshold = options.uncertainConfidenceThreshold ?? 0.75;
 
@@ -548,6 +578,7 @@ export function solvePlayability(
         capo,
         minFret,
         maxFret,
+        allowedStringsSet,
       ),
     );
     if (perNoteCandidates.length === 1) {
