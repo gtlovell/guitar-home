@@ -2028,10 +2028,12 @@ export default function SongsAndLessonsPage() {
         </div>
       </div>
 
-      {/* M4: Synced alphaTab Lesson Player, Custom 24-Fret Interactive Fretboard & Timing-Safe Tab Editor */}
+      {/* M4 + M5: Local Song-to-Lesson Transcription, Synced alphaTab Lesson Player, Custom 24-Fret Fretboard & Tab Editor */}
       <LessonStudioPanel
         activeSong={activeSong}
         activeSongTempoMap={tempoMap}
+        activeSongStems={stems}
+        activeSongTakes={takes}
       />
     </div>
   );

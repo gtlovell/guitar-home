@@ -1,7 +1,7 @@
 [project]
 name = "guitar-home-ml-worker"
-version = "0.3.0"
-description = "Local FastAPI ML sidecar for Guitar Home: 6-stem separation (HT-Demucs / BS-RoFormer) and offline beat/downbeat tracking (Beat This! / madmom)"
+version = "0.4.0"
+description = "Local FastAPI ML sidecar for Guitar Home: 6-stem separation (HT-Demucs / BS-RoFormer), beat/downbeat tracking (Beat This!), and local guitar transcription (Spotify Basic Pitch)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -24,6 +24,9 @@ roformer = [
 ]
 beats = [
   "beat-this>=0.1.0",
+]
+transcribe = [
+  "basic-pitch>=0.3.2",
 ]
 dev = [
   "pytest>=8.3.0",

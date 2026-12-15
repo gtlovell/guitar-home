@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-WORKER_VERSION = "0.3.0"
+WORKER_VERSION = "0.4.0"
 STEM_KINDS: tuple[str, ...] = ("guitar", "bass", "drums", "vocals", "piano", "other")
 
 ARTIFACTS_DIR = Path(
@@ -51,6 +51,7 @@ def detect_capabilities() -> dict[str, object]:
     has_roformer = _has_module("audio_separator")
     has_beat_this = has_torch and _has_module("beat_this")
     has_madmom = _has_module("madmom")
+    has_basic_pitch = _has_module("basic_pitch")
 
     return {
         "status": "ok",
@@ -65,6 +66,10 @@ def detect_capabilities() -> dict[str, object]:
             "beats": {
                 "beat_this": has_beat_this,
                 "madmom": has_madmom,
+                "dsp-fallback": True,
+            },
+            "transcribe": {
+                "basic_pitch": has_basic_pitch,
                 "dsp-fallback": True,
             },
         },

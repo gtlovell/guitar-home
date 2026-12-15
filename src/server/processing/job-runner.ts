@@ -1,26 +1,45 @@
 import crypto from "node:crypto";
 import {
   STEM_KINDS,
+  createEditHistory,
   decodeWavPcm,
   detectTempoMapFromPcm,
   encodeWavPcm16,
+  generateLocalLesson,
+  normalizeTranscriptionSettings,
   separateStemsZeroPhasePcm,
   sortStemsCanonical,
+  transcribeAudioDspFallback,
+  type LessonDocument,
+  type LocalLessonSummary,
+  type RawTranscribedNote,
   type Stem,
   type StemKind,
   type StemSeparationModel,
   type TempoMap,
+  type TranscriptionAudioSource,
+  type TranscriptionSettings,
 } from "@/core";
 import { getServerStorage } from "@/server/storage/sqlite-adapter";
+import { saveLessonRecord } from "@/server/storage/lessons";
 import {
   getConfiguredMlWorkerUrl,
   getMimeTypeForAudioPath,
   getServerAssetStore,
 } from "@/server/storage/assets";
 
-export type ProcessingJobKind = "stems" | "beats";
+export type ProcessingJobKind = "stems" | "beats" | "transcribe";
 export type ProcessingJobStatus = "queued" | "running" | "completed" | "failed";
 export type ProcessingExecutionMode = "ml-worker" | "local-dsp-fallback";
+
+export interface TranscriptionJobOptions {
+  source?: TranscriptionAudioSource;
+  attemptId?: string | null;
+  title?: string;
+  tuning?: number[];
+  capo?: number;
+  settings?: Partial<TranscriptionSettings>;
+}
 
 export interface ProcessingJobRecord {
   jobId: string;
@@ -37,6 +56,10 @@ export interface ProcessingJobRecord {
   result: {
     stems?: Stem[];
     tempoMap?: TempoMap;
+    lesson?: LessonDocument;
+    summary?: LocalLessonSummary;
+    rawNotesCount?: number;
+    audioSourceUsed?: TranscriptionAudioSource;
     sampleRate?: number;
     totalFrames?: number;
   } | null;
@@ -155,6 +178,21 @@ class ProcessingJobManager {
     const record = this.createJob(songId, "beats", "beat_this");
     void this.runBeatTracking(record.jobId, songId);
     return record;
+  }
+
+  public startTranscriptionJob(
+    songId: string,
+    options: TranscriptionJobOptions = {},
+  ): ProcessingJobRecord {
+    const record = this.createJob(songId, "transcribe", "basic_pitch");
+    void this.runTranscription(record.jobId, songId, options);
+    return record;
+  }
+
+  public async checkMlWorkerOnline(): Promise<{ online: boolean; workerUrl: string }> {
+    const workerUrl = await getConfiguredMlWorkerUrl();
+    const online = await this.isWorkerOnline(workerUrl);
+    return { online, workerUrl };
   }
 
   private async isWorkerOnline(workerUrl: string): Promise<boolean> {
@@ -619,6 +657,241 @@ class ProcessingJobManager {
         status: "failed",
         stage: "Beat tracking failed",
         error: err instanceof Error ? err.message : "Unknown beat tracking error",
+      });
+    }
+  }
+
+  private async runTranscription(
+    jobId: string,
+    songId: string,
+    options: TranscriptionJobOptions,
+  ): Promise<void> {
+    try {
+      this.updateJob(jobId, {
+        status: "running",
+        progress: 6,
+        stage: "Resolving guitar audio source for local transcription",
+      });
+
+      const ctx = await getServerStorage();
+      const { repository } = ctx;
+      const song = repository.songs.getById(songId);
+      if (!song) {
+        throw new Error(`Song ${songId} not found`);
+      }
+
+      const settings = normalizeTranscriptionSettings(options.settings);
+      const assetStore = getServerAssetStore();
+
+      // Resolve audio source: explicit attempt -> explicit/available guitar stem -> full song mix
+      let audioPath = song.file_path;
+      let audioSourceUsed: TranscriptionAudioSource = "song_mix";
+
+      if (options.source === "attempt" && options.attemptId) {
+        const attempt = repository.attempts.getById(options.attemptId);
+        if (!attempt?.recording_path) {
+          throw new Error(`Recorded DI take ${options.attemptId} not found`);
+        }
+        audioPath = attempt.recording_path;
+        audioSourceUsed = "attempt";
+      } else if (options.source === "guitar_stem" || !options.source) {
+        const guitarStem = repository.stems
+          .listBySong(songId)
+          .find((s) => s.kind === "guitar");
+        if (guitarStem) {
+          audioPath = guitarStem.file_path;
+          audioSourceUsed = "guitar_stem";
+        } else if (options.source === "guitar_stem") {
+          throw new Error(
+            "Isolated guitar stem not found. Separate stems first or select Full Song / Dry-DI Take.",
+          );
+        }
+      }
+
+      const audioAsset = await assetStore.get(audioPath);
+      if (!audioAsset) {
+        throw new Error("Selected audio file is missing from local storage");
+      }
+
+      const workerUrl = await getConfiguredMlWorkerUrl();
+      const workerOnline = await this.isWorkerOnline(workerUrl);
+
+      let rawNotes: RawTranscribedNote[] = [];
+      let sampleRate = 44100;
+      let durationSeconds = song.duration || 4;
+      let backend = "server-dsp-fallback";
+      let device = "cpu";
+      let modelUsed = "basic-pitch-dsp-fallback";
+      let executionMode: ProcessingExecutionMode = "local-dsp-fallback";
+
+      if (workerOnline) {
+        executionMode = "ml-worker";
+        this.updateJob(jobId, {
+          progress: 14,
+          stage: "Submitting guitar audio to local ML worker (Spotify Basic Pitch)",
+          executionMode,
+        });
+
+        const baseUrl = workerUrl.replace(/\/$/, "");
+        const form = new FormData();
+        const mime = getMimeTypeForAudioPath(audioPath);
+        const filename = audioPath.split("/").pop() || "guitar.wav";
+        const copy = new Uint8Array(audioAsset.data.byteLength);
+        copy.set(audioAsset.data);
+        form.append("file", new Blob([copy], { type: mime }), filename);
+        form.append("onset_threshold", String(settings.onsetThreshold));
+        form.append("frame_threshold", String(settings.frameThreshold));
+        form.append("min_note_duration_ms", String(settings.minNoteDurationMs));
+        form.append("min_frequency_hz", String(settings.minFrequencyHz));
+        form.append("max_frequency_hz", String(settings.maxFrequencyHz));
+        form.append("melodia_trick", String(settings.melodiaTrick));
+
+        const submitRes = await fetch(`${baseUrl}/jobs/transcribe`, {
+          method: "POST",
+          body: form,
+        });
+        if (!submitRes.ok) {
+          throw new Error(
+            `ML worker rejected transcription job (${submitRes.status})`,
+          );
+        }
+
+        let remoteState = (await submitRes.json()) as RemoteWorkerJobResponse;
+        const remoteJobId = remoteState.job_id;
+        const startedAt = Date.now();
+
+        while (Date.now() - startedAt < 5 * 60 * 1000) {
+          const pollRes = await fetch(`${baseUrl}/jobs/${remoteJobId}`, {
+            cache: "no-store",
+          });
+          if (!pollRes.ok) {
+            throw new Error(
+              `Failed to poll ML worker transcription job (${pollRes.status})`,
+            );
+          }
+          remoteState = (await pollRes.json()) as RemoteWorkerJobResponse;
+          this.updateJob(jobId, {
+            progress: Math.min(82, Math.max(18, Math.round(remoteState.progress * 0.8))),
+            stage: remoteState.stage || "Transcribing guitar notes on ML worker",
+            backend: remoteState.backend ?? null,
+            device: remoteState.device ?? null,
+          });
+          if (remoteState.status === "completed") break;
+          if (remoteState.status === "failed") {
+            throw new Error(remoteState.error || "ML worker transcription failed");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+
+        if (remoteState.status !== "completed" || !remoteState.result) {
+          throw new Error("ML worker transcription job timed out");
+        }
+
+        rawNotes = (remoteState.result.notes ?? []) as RawTranscribedNote[];
+        sampleRate = Number(remoteState.result.sample_rate ?? 44100);
+        durationSeconds = Number(
+          remoteState.result.duration_seconds ?? song.duration ?? 4,
+        );
+        backend = String(
+          remoteState.backend || remoteState.result.backend || "basic_pitch",
+        );
+        device = String(remoteState.device || "cpu");
+        modelUsed = String(remoteState.result.model || `ml-worker:${backend}`);
+      } else {
+        this.updateJob(jobId, {
+          progress: 24,
+          stage: "ML worker offline — running server-side DSP transcription fallback",
+          executionMode: "local-dsp-fallback",
+          backend: "server-dsp-fallback",
+          device: "cpu",
+        });
+
+        let decoded;
+        try {
+          decoded = decodeWavPcm(audioAsset.data);
+        } catch {
+          throw new Error(
+            "Local ML worker is offline and this audio asset is not PCM WAV. Use the browser Basic Pitch Web Worker or start ml-worker/start.sh.",
+          );
+        }
+
+        const ch0 = decoded.channels[0] ?? new Float32Array(0);
+        let mono = ch0;
+        if (decoded.channels.length > 1) {
+          mono = new Float32Array(ch0.length);
+          const scale = 1 / decoded.channels.length;
+          for (const ch of decoded.channels) {
+            for (let i = 0; i < mono.length; i += 1) {
+              mono[i] = (mono[i] ?? 0) + (ch[i] ?? 0) * scale;
+            }
+          }
+        }
+
+        sampleRate = decoded.sampleRate;
+        durationSeconds = mono.length / Math.max(1, sampleRate);
+        rawNotes = transcribeAudioDspFallback(mono, sampleRate, settings);
+      }
+
+      this.updateJob(jobId, {
+        progress: 86,
+        stage: "Solving optimal string/fret playability, sections & practice cues",
+      });
+
+      const songTempoMap =
+        (song.tempo_map_id
+          ? repository.tempoMaps.getById(song.tempo_map_id)
+          : null) ??
+        repository.tempoMaps.listBySong(songId)[0] ??
+        null;
+
+      const sourceLabel =
+        audioSourceUsed === "guitar_stem"
+          ? "Guitar Stem"
+          : audioSourceUsed === "attempt"
+            ? "Dry-DI Take"
+            : "Local Transcription";
+
+      const generated = generateLocalLesson({
+        id: `lesson-local-${crypto.randomUUID().slice(0, 8)}`,
+        songId: song.id,
+        title: options.title?.trim() || `${song.title} — ${sourceLabel}`,
+        rawNotes,
+        songTempoMap,
+        durationSeconds,
+        tuning: options.tuning,
+        capo: options.capo,
+        modelUsed,
+        quantizeSubdivision: settings.quantizeSubdivision,
+        quantizeStrength: settings.quantizeStrength,
+      });
+
+      this.updateJob(jobId, {
+        progress: 94,
+        stage: "Saving playable Lesson & Tab to SQLite",
+      });
+
+      const saved = saveLessonRecord(ctx, generated.lesson, createEditHistory());
+
+      this.updateJob(jobId, {
+        status: "completed",
+        progress: 100,
+        stage: `Lesson ready (${generated.summary.noteCount} notes · ${generated.summary.sectionCount} sections)`,
+        backend,
+        device,
+        executionMode,
+        result: {
+          lesson: saved.lesson,
+          summary: generated.summary,
+          rawNotesCount: rawNotes.length,
+          audioSourceUsed,
+          sampleRate,
+        },
+      });
+    } catch (err) {
+      this.updateJob(jobId, {
+        status: "failed",
+        stage: "Local transcription failed",
+        error: err instanceof Error ? err.message : "Unknown transcription error",
       });
     }
   }

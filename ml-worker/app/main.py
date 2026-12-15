@@ -16,11 +16,12 @@ from .beats import track_beats
 from .config import ARTIFACTS_DIR, WORKER_VERSION, detect_capabilities
 from .jobs import job_manager
 from .stems import separate_stems
+from .transcribe import transcribe_guitar
 
 app = FastAPI(
     title="Guitar Home Local ML Worker",
     version=WORKER_VERSION,
-    description="Local FastAPI worker for 6-stem separation (HT-Demucs / BS-RoFormer) and beat/downbeat tracking (Beat This!).",
+    description="Local FastAPI worker for 6-stem separation (HT-Demucs / BS-RoFormer), beat/downbeat tracking (Beat This!), and guitar transcription (Spotify Basic Pitch).",
 )
 
 app.add_middleware(
@@ -109,6 +110,69 @@ async def create_beats_job(
             job_manager.update(record.job_id, status="running", progress=5, stage="Starting beat tracking")
             result = track_beats(
                 input_path=input_path,
+                on_progress=lambda pct, stage: job_manager.update(
+                    record.job_id,
+                    status="running",
+                    progress=pct,
+                    stage=stage,
+                ),
+            )
+            job_manager.update(
+                record.job_id,
+                status="completed",
+                progress=100,
+                stage="Completed",
+                backend=str(result.get("backend", "dsp-fallback")),
+                device=str(result.get("device", "cpu")),
+                result=result,
+            )
+        except Exception as exc:  # pragma: no cover
+            job_manager.update(
+                record.job_id,
+                status="failed",
+                stage="Failed",
+                error=str(exc),
+            )
+
+    threading.Thread(target=worker, daemon=True).start()
+    return record.to_dict()
+
+
+@app.post("/jobs/transcribe", status_code=202)
+async def create_transcribe_job(
+    file: UploadFile = File(...),
+    onset_threshold: float = Form(0.55),
+    frame_threshold: float = Form(0.35),
+    min_note_duration_ms: float = Form(60.0),
+    min_frequency_hz: float = Form(75.0),
+    max_frequency_hz: float = Form(1400.0),
+    melodia_trick: bool = Form(True),
+) -> dict[str, object]:
+    record = job_manager.create(kind="transcribe", model="basic_pitch")
+    job_dir = ARTIFACTS_DIR / record.job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_name = Path(file.filename or "guitar.wav").name
+    input_path = job_dir / f"source_{safe_name}"
+    raw_bytes = await file.read()
+    input_path.write_bytes(raw_bytes)
+
+    def worker() -> None:
+        try:
+            job_manager.update(
+                record.job_id,
+                status="running",
+                progress=5,
+                stage="Starting local guitar transcription (Basic Pitch)",
+            )
+            result = transcribe_guitar(
+                input_path=input_path,
+                onset_threshold=onset_threshold,
+                frame_threshold=frame_threshold,
+                min_note_duration_ms=min_note_duration_ms,
+                min_frequency_hz=min_frequency_hz,
+                max_frequency_hz=max_frequency_hz,
+                melodia_trick=melodia_trick,
                 on_progress=lambda pct, stage: job_manager.update(
                     record.job_id,
                     status="running",

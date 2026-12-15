@@ -38,12 +38,14 @@ import {
   updateLessonNote,
   updateLessonSection,
   updateLessonTuningAndCapo,
+  type Attempt,
   type FingeringSource,
   type LeftFinger,
   type LessonDocument,
   type LessonEditHistory,
   type RightFinger,
   type Song,
+  type Stem,
   type Technique,
   type TempoMap,
 } from "@/core";
@@ -52,6 +54,7 @@ import {
   type FretboardNoteMarker,
 } from "@/components/fretboard/Fretboard";
 import { AlphaTabPlayer } from "./AlphaTabPlayer";
+import { LocalTranscriptionPanel } from "./LocalTranscriptionPanel";
 import {
   formatPreciseTimecode,
   useTransportStore,
@@ -66,6 +69,8 @@ interface LessonRecordPayload {
 export interface LessonStudioPanelProps {
   activeSong?: Song | null;
   activeSongTempoMap?: TempoMap | null;
+  activeSongStems?: readonly Stem[];
+  activeSongTakes?: readonly Attempt[];
 }
 
 const ARTICULATION_TAGS: readonly { id: Technique; label: string }[] = [
@@ -113,6 +118,8 @@ const RIGHT_FINGERS: readonly { value: string; label: string; parsed?: RightFing
 export function LessonStudioPanel({
   activeSong = null,
   activeSongTempoMap = null,
+  activeSongStems = [],
+  activeSongTakes = [],
 }: LessonStudioPanelProps) {
   const [lessons, setLessons] = useState<LessonRecordPayload[]>([]);
   const [activeLessonId, setActiveLessonId] = useState<string | null>(null);
@@ -318,6 +325,25 @@ export function LessonStudioPanel({
       );
     }
   }, [activeSong]);
+
+  const handleLocalLessonGenerated = useCallback(
+    (created: LessonRecordPayload) => {
+      setLessons((prev) => [
+        created,
+        ...prev.filter((item) => item.lesson.id !== created.lesson.id),
+      ]);
+      setActiveLessonId(created.lesson.id);
+      setLesson(created.lesson);
+      setHistory(created.history);
+      setSelectedNoteId(created.lesson.notes[0]?.id ?? null);
+      setSaveState("saved");
+      setEditorError(null);
+      if (!hasLoadedAudio) {
+        setBpm(Math.round(created.lesson.tempoMap.bpmEstimate));
+      }
+    },
+    [hasLoadedAudio, setBpm],
+  );
 
   const handleSyncLessonToSongTempoMap = useCallback(() => {
     if (!lesson || !activeSongTempoMap) return;
@@ -840,6 +866,15 @@ export function LessonStudioPanel({
           </span>
         </div>
       </div>
+
+      {/* M5: Local Song-to-Lesson Transcription (Spotify Basic Pitch ML Worker + Browser Web Worker Fallback) */}
+      <LocalTranscriptionPanel
+        activeSong={activeSong}
+        stems={activeSongStems}
+        takes={activeSongTakes}
+        activeSongTempoMap={activeSongTempoMap}
+        onLessonGenerated={handleLocalLessonGenerated}
+      />
 
       {editorError ? (
         <div

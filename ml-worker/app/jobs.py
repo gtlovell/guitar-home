@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-JobKind = Literal["stems", "beats"]
+JobKind = Literal["stems", "beats", "transcribe"]
 JobStatus = Literal["queued", "running", "completed", "failed"]
 
 

@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@coderline/alphatab": "^1.9.0",
+    "@spotify/basic-pitch": "^1.0.1",
     "lucide-react": "^0.511.0",
     "next": "^15.3.2",
     "react": "^19.1.0",

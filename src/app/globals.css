@@ -155,6 +155,37 @@ input:focus-visible {
   outline-offset: 2px;
 }
 
+/* Native accessible progress bar styled per Modern Web Guidance */
+progress.studio-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  inline-size: 100%;
+  block-size: 0.375rem;
+  --progress-bar-radius: 999px;
+  --progress-bar-track: oklch(0.24 0 0);
+  --progress-bar-fill: var(--studio-accent);
+  border-radius: var(--progress-bar-radius);
+  background: var(--progress-bar-track);
+}
+
+progress.studio-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.studio-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease-out;
+}
+
+progress.studio-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease-out;
+}
+
 /* Native popover styling */
 [popover].studio-popover {
   margin: auto;

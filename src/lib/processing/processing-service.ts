@@ -1,8 +1,16 @@
 "use client";
 
-import type { Stem, StemSeparationModel, TempoMap } from "@/core";
+import type {
+  LessonDocument,
+  LocalLessonSummary,
+  Stem,
+  StemSeparationModel,
+  TempoMap,
+  TranscriptionAudioSource,
+  TranscriptionSettings,
+} from "@/core";
 
-export type ProcessingJobKind = "stems" | "beats";
+export type ProcessingJobKind = "stems" | "beats" | "transcribe";
 export type ProcessingJobStatus = "queued" | "running" | "completed" | "failed";
 export type ProcessingExecutionMode = "ml-worker" | "local-dsp-fallback";
 
@@ -21,12 +29,42 @@ export interface ProcessingJobSnapshot {
   result: {
     stems?: Stem[];
     tempoMap?: TempoMap;
+    lesson?: LessonDocument;
+    summary?: LocalLessonSummary;
+    rawNotesCount?: number;
+    audioSourceUsed?: TranscriptionAudioSource;
     sampleRate?: number;
     totalFrames?: number;
   } | null;
   createdAt: string;
   updatedAt: string;
 }
+
+export interface TranscribeSubmissionRequest {
+  source?: TranscriptionAudioSource;
+  attemptId?: string | null;
+  title?: string;
+  tuning?: number[];
+  capo?: number;
+  settings?: Partial<TranscriptionSettings>;
+  preferBrowserWorker?: boolean;
+}
+
+export type TranscribeSubmissionResponse =
+  | {
+      mode: "browser-fallback";
+      audioUrl: string;
+      audioSourceUsed: TranscriptionAudioSource;
+      songTitle: string;
+      songDuration: number;
+      tempoMap: TempoMap | null;
+      settings: TranscriptionSettings;
+    }
+  | {
+      mode: "ml-worker" | "server-fallback";
+      audioSourceUsed: TranscriptionAudioSource;
+      job: ProcessingJobSnapshot;
+    };
 
 export interface TempoMapOverrideRequest {
   bpmOverride?: number;
@@ -46,6 +84,10 @@ export interface ProcessingService {
     model: StemSeparationModel,
   ): Promise<ProcessingJobSnapshot>;
   submitBeatTracking(songId: string): Promise<ProcessingJobSnapshot>;
+  submitLocalTranscription(
+    songId: string,
+    request?: TranscribeSubmissionRequest,
+  ): Promise<TranscribeSubmissionResponse>;
   getJobStatus(jobId: string): Promise<ProcessingJobSnapshot>;
   waitForJob(
     jobId: string,
@@ -91,6 +133,22 @@ export class HttpProcessingService implements ProcessingService {
     }
     const data = (await res.json()) as { job: ProcessingJobSnapshot };
     return data.job;
+  }
+
+  public async submitLocalTranscription(
+    songId: string,
+    request: TranscribeSubmissionRequest = {},
+  ): Promise<TranscribeSubmissionResponse> {
+    const res = await fetch(`${this.basePath}/songs/${songId}/transcribe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(body.error || "Failed to start local guitar transcription");
+    }
+    return (await res.json()) as TranscribeSubmissionResponse;
   }
 
   public async getJobStatus(jobId: string): Promise<ProcessingJobSnapshot> {
