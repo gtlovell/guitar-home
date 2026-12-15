@@ -15,6 +15,11 @@
 
 # Local data & env
 /data
+/ml-worker/.venv
+/ml-worker/artifacts
+/ml-worker/**/__pycache__
+*.pyc
+.pytest_cache
 .env
 .env.local
 .env.*.local

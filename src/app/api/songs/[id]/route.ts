@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { SongSourceTypeSchema, WaveformPyramidSchema } from "@/core";
+import {
+  SongSourceTypeSchema,
+  WaveformPyramidSchema,
+  sortStemsCanonical,
+} from "@/core";
 import { getServerStorage } from "@/server/storage/sqlite-adapter";
 import { getServerAssetStore } from "@/server/storage/assets";
 
@@ -19,6 +23,11 @@ export async function GET(
   const markers = repository.markers.listBySong(id);
   const loops = repository.loops.listBySong(id);
   const attempts = repository.attempts.listByTarget("song", id);
+  const stems = sortStemsCanonical(repository.stems.listBySong(id));
+  const tempoMap =
+    (song.tempo_map_id ? repository.tempoMaps.getById(song.tempo_map_id) : null) ??
+    repository.tempoMaps.listBySong(id)[0] ??
+    null;
 
   const assetStore = getServerAssetStore();
   let peaks = null;
@@ -51,6 +60,8 @@ export async function GET(
     markers,
     loops,
     attempts,
+    stems,
+    tempoMap,
     peaks,
   });
 }
@@ -120,6 +131,9 @@ export async function DELETE(
   const assetStore = getServerAssetStore();
   await assetStore.delete(existing.file_path).catch(() => undefined);
   await assetStore.delete(`songs/${id}/peaks.json`).catch(() => undefined);
+  for (const stem of repository.stems.listBySong(id)) {
+    await assetStore.delete(stem.file_path).catch(() => undefined);
+  }
   repository.songs.delete(id);
 
   return NextResponse.json({ deleted: true, id });

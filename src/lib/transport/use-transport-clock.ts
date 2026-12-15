@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { getStudioPlaybackEngine } from "@/lib/audio/playback-engine";
 import { getDryDiInputManager } from "@/lib/audio/di-input";
+import { getStudioMetronomeEngine } from "@/lib/audio/metronome-engine";
 import { useTransportStore } from "./transport-store";
 
 /**
@@ -26,6 +27,20 @@ export function useTransportClock(): void {
   const hasLoadedAudio = useTransportStore((s) => s.hasLoadedAudio);
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
   const noiseGateDb = useTransportStore((s) => s.noiseGateDb);
+  const metronomeEnabled = useTransportStore((s) => s.metronomeEnabled);
+  const bpm = useTransportStore((s) => s.bpm);
+  const timeSignature = useTransportStore((s) => s.timeSignature);
+  const subdivision = useTransportStore((s) => s.subdivision);
+  const accentPattern = useTransportStore((s) => s.accentPattern);
+  const countInBars = useTransportStore((s) => s.countInBars);
+  const gapClickEnabled = useTransportStore((s) => s.gapClickEnabled);
+  const gapPlayBars = useTransportStore((s) => s.gapPlayBars);
+  const gapMuteBars = useTransportStore((s) => s.gapMuteBars);
+  const metronomeVolume = useTransportStore((s) => s.metronomeVolume);
+  const metronomeSyncToTempoMap = useTransportStore(
+    (s) => s.metronomeSyncToTempoMap,
+  );
+  const activeTempoMap = useTransportStore((s) => s.activeTempoMap);
 
   const advanceTime = useTransportStore((s) => s.advanceTime);
   const syncAudioTime = useTransportStore((s) => s.syncAudioTime);
@@ -33,6 +48,9 @@ export function useTransportClock(): void {
   const setInputLevelDb = useTransportStore((s) => s.setInputLevelDb);
   const setInputClipping = useTransportStore((s) => s.setInputClipping);
   const updateLiveTelemetry = useTransportStore((s) => s.updateLiveTelemetry);
+  const setMetronomeVisualTick = useTransportStore(
+    (s) => s.setMetronomeVisualTick,
+  );
 
   const lastTimestampRef = useRef<number | null>(null);
   const lastSeekNonceRef = useRef<number>(seekNonce);
@@ -65,6 +83,61 @@ export function useTransportClock(): void {
   useEffect(() => {
     getDryDiInputManager().setNoiseGateDb(noiseGateDb);
   }, [noiseGateDb]);
+
+  // Subscribe precision Web Audio metronome visual beat ticks -> transport store
+  useEffect(() => {
+    const metronome = getStudioMetronomeEngine();
+    return metronome.subscribeVisualTick((tick) => {
+      setMetronomeVisualTick({
+        bar: tick.bar,
+        beat: tick.beat,
+        isGapMuted: tick.isGapMuted,
+        isCountIn: tick.isCountIn,
+      });
+    });
+  }, [setMetronomeVisualTick]);
+
+  // Keep precision Web Audio metronome configuration & TempoMap synced live
+  useEffect(() => {
+    const metronome = getStudioMetronomeEngine();
+    metronome.setConfig({
+      bpm,
+      timeSignature,
+      subdivision,
+      accentPattern,
+      countInBars,
+      gapClickEnabled,
+      gapPlayBars,
+      gapMuteBars,
+      volume: metronomeVolume,
+      syncToTempoMap: metronomeSyncToTempoMap,
+    });
+  }, [
+    bpm,
+    timeSignature,
+    subdivision,
+    accentPattern,
+    countInBars,
+    gapClickEnabled,
+    gapPlayBars,
+    gapMuteBars,
+    metronomeVolume,
+    metronomeSyncToTempoMap,
+  ]);
+
+  useEffect(() => {
+    getStudioMetronomeEngine().setTempoMap(activeTempoMap);
+  }, [activeTempoMap]);
+
+  // Start / stop Web Audio precision metronome when toggled
+  useEffect(() => {
+    const metronome = getStudioMetronomeEngine();
+    if (metronomeEnabled) {
+      void metronome.start();
+    } else {
+      metronome.stop();
+    }
+  }, [metronomeEnabled]);
 
   // Keep engine & DI detector informed of calibrated device latency & end-of-track callback
   useEffect(() => {

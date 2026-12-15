@@ -24,23 +24,43 @@ import {
   X,
 } from "lucide-react";
 import {
+  STEM_KINDS,
+  applyMuteGuitarPreset,
+  applySoloGuitarPreset,
   buildWaveformPyramid,
+  createDefaultStemMix,
   createSampleLessonDocument,
   midiToNoteName,
+  snapLoopRangeToBars,
   type Attempt,
   type Loop,
   type Marker,
   type Song,
+  type Stem,
+  type StemKind,
+  type StemMixStateMap,
+  type StemSeparationModel,
+  type TempoMap,
   type WaveformPyramid,
 } from "@/core";
+import { BeatGridPanel } from "@/components/studio/BeatGridPanel";
 import {
   FretboardPreview,
   type FretboardMarker,
 } from "@/components/studio/FretboardPreview";
+import { StemMixerPanel } from "@/components/studio/StemMixerPanel";
 import { WaveformViewer } from "@/components/studio/WaveformViewer";
 import { decodeAudioArrayBuffer } from "@/lib/audio/audio-context";
-import { getStudioPlaybackEngine } from "@/lib/audio/playback-engine";
+import {
+  getStudioPlaybackEngine,
+  type PlaybackTrackSource,
+} from "@/lib/audio/playback-engine";
 import { getDryDiInputManager } from "@/lib/audio/di-input";
+import {
+  getProcessingService,
+  type ProcessingJobSnapshot,
+  type TempoMapOverrideRequest,
+} from "@/lib/processing/processing-service";
 import {
   formatPreciseTimecode,
   formatTimecode,
@@ -51,6 +71,8 @@ interface SongListItem extends Song {
   markerCount?: number;
   loopCount?: number;
   takeCount?: number;
+  stemCount?: number;
+  hasTempoMap?: boolean;
 }
 
 interface SongAttemptItem extends Attempt {
@@ -65,6 +87,8 @@ interface SongDetailResponse {
   markers: Marker[];
   loops: Loop[];
   attempts: SongAttemptItem[];
+  stems?: Stem[];
+  tempoMap?: TempoMap | null;
   peaks: WaveformPyramid | null;
 }
 
@@ -80,6 +104,7 @@ function extractChannelsFromAudioBuffer(buffer: AudioBuffer): Float32Array[] {
 export default function SongsAndLessonsPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const backingBufferRef = useRef<AudioBuffer | null>(null);
+  const stemBuffersRef = useRef<Partial<Record<StemKind, AudioBuffer>>>({});
 
   const [songs, setSongs] = useState<SongListItem[]>([]);
   const [selectedSongId, setSelectedSongId] = useState<string | null>(null);
@@ -89,6 +114,22 @@ export default function SongsAndLessonsPage() {
   const [markers, setMarkers] = useState<Marker[]>([]);
   const [loops, setLoops] = useState<Loop[]>([]);
   const [takes, setTakes] = useState<SongAttemptItem[]>([]);
+
+  // M3: 6-stem separation & mixer state
+  const [stems, setStems] = useState<Stem[]>([]);
+  const [stemMix, setStemMix] = useState<StemMixStateMap>(() =>
+    createDefaultStemMix(),
+  );
+  const [useStemPlayback, setUseStemPlayback] = useState(false);
+  const [selectedStemModel, setSelectedStemModel] =
+    useState<StemSeparationModel>("htdemucs_6s");
+  const [stemJob, setStemJob] = useState<ProcessingJobSnapshot | null>(null);
+  const [isDecodingStems, setIsDecodingStems] = useState(false);
+
+  // M3: Beat grid & TempoMap state
+  const [tempoMap, setTempoMap] = useState<TempoMap | null>(null);
+  const [beatJob, setBeatJob] = useState<ProcessingJobSnapshot | null>(null);
+  const [snapLoopToBars, setSnapLoopToBars] = useState(true);
 
   // Import state
   const [importSourceType, setImportSourceType] = useState<"file" | "suno">("file");
@@ -126,6 +167,7 @@ export default function SongsAndLessonsPage() {
   const isRecordingTake = useTransportStore((s) => s.isRecordingTake);
   const timeStretchReady = useTransportStore((s) => s.timeStretchReady);
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
+  const mlWorkerStatus = useTransportStore((s) => s.mlWorkerStatus);
 
   const loadTrack = useTransportStore((s) => s.loadTrack);
   const setLoopBounds = useTransportStore((s) => s.setLoopBounds);
@@ -135,6 +177,7 @@ export default function SongsAndLessonsPage() {
   const setPlaying = useTransportStore((s) => s.setPlaying);
   const setAudioEngineStatus = useTransportStore((s) => s.setAudioEngineStatus);
   const setRecordingTake = useTransportStore((s) => s.setRecordingTake);
+  const setActiveTempoMap = useTransportStore((s) => s.setActiveTempoMap);
 
   const sampleLesson = useMemo(() => createSampleLessonDocument(), []);
   const fretboardMarkers: FretboardMarker[] = useMemo(
@@ -165,11 +208,74 @@ export default function SongsAndLessonsPage() {
     return data.songs;
   }, []);
 
+  const decodeAndLoadStems = useCallback(
+    async (
+      songId: string,
+      stemRecords: readonly Stem[],
+      mix: StemMixStateMap,
+    ): Promise<boolean> => {
+      if (stemRecords.length === 0) return false;
+      setIsDecodingStems(true);
+      try {
+        const service = getProcessingService();
+        const decodedEntries = await Promise.all(
+          stemRecords.map(async (stem) => {
+            const res = await fetch(service.getStemAudioUrl(songId, stem.id), {
+              cache: "no-store",
+            });
+            if (!res.ok) {
+              throw new Error(`Failed to fetch ${stem.kind} stem audio`);
+            }
+            const buf = await decodeAudioArrayBuffer(await res.arrayBuffer());
+            return [stem.kind, buf] as const;
+          }),
+        );
+
+        const nextMap: Partial<Record<StemKind, AudioBuffer>> = {};
+        const tracks: PlaybackTrackSource[] = [];
+        for (const [kind, buf] of decodedEntries) {
+          nextMap[kind] = buf;
+          const ch = mix[kind];
+          tracks.push({
+            id: `stem-${kind}`,
+            name: `${kind.charAt(0).toUpperCase()}${kind.slice(1)} Stem`,
+            buffer: buf,
+            gain: ch.gain,
+            muted: ch.muted,
+            solo: ch.solo,
+          });
+        }
+        stemBuffersRef.current = nextMap;
+
+        const engine = getStudioPlaybackEngine();
+        const wasPlaying = engine.isCurrentlyPlaying();
+        const savedPos = engine.getPlaybackTimeSeconds();
+        const loaded = await engine.loadTracks(tracks);
+        setAudioEngineStatus({
+          hasLoadedAudio: true,
+          timeStretchReady: loaded.usingSignalsmithWorklet,
+        });
+        if (wasPlaying) {
+          await engine.play(savedPos);
+        } else {
+          engine.seek(savedPos);
+        }
+        return true;
+      } finally {
+        setIsDecodingStems(false);
+      }
+    },
+    [setAudioEngineStatus],
+  );
+
   const selectSong = useCallback(
     async (songId: string) => {
       setIsLoadingSong(true);
       setErrorMessage(null);
       setActiveTakeId(null);
+      setStemJob(null);
+      setBeatJob(null);
+      stemBuffersRef.current = {};
 
       try {
         const res = await fetch(`/api/songs/${songId}`, { cache: "no-store" });
@@ -184,6 +290,14 @@ export default function SongsAndLessonsPage() {
         setLoops(detail.loops);
         setTakes(detail.attempts);
         setActivePeaks(detail.peaks);
+
+        const loadedStems = detail.stems ?? [];
+        const loadedTempoMap = detail.tempoMap ?? null;
+        const freshMix = createDefaultStemMix();
+        setStems(loadedStems);
+        setStemMix(freshMix);
+        setTempoMap(loadedTempoMap);
+        setActiveTempoMap(loadedTempoMap);
 
         // Fetch audio bytes & decode for Web Audio playback engine
         const audioRes = await fetch(`/api/songs/${songId}/audio`, {
@@ -211,15 +325,24 @@ export default function SongsAndLessonsPage() {
           });
         }
 
-        const engine = getStudioPlaybackEngine();
-        const loaded = await engine.loadTracks([
-          {
-            id: "backing",
-            name: detail.song.title,
-            buffer: audioBuffer,
-            gain: backingGain,
-          },
-        ]);
+        let loadedTimeStretch = false;
+        if (loadedStems.length > 0) {
+          await decodeAndLoadStems(songId, loadedStems, freshMix);
+          setUseStemPlayback(true);
+          loadedTimeStretch = getStudioPlaybackEngine().isUsingTimeStretchWorklet();
+        } else {
+          setUseStemPlayback(false);
+          const engine = getStudioPlaybackEngine();
+          const loaded = await engine.loadTracks([
+            {
+              id: "backing",
+              name: detail.song.title,
+              buffer: audioBuffer,
+              gain: backingGain,
+            },
+          ]);
+          loadedTimeStretch = loaded.usingSignalsmithWorklet;
+        }
 
         const songDuration =
           audioBuffer.duration > 0 ? audioBuffer.duration : detail.song.duration;
@@ -228,12 +351,12 @@ export default function SongsAndLessonsPage() {
           title: detail.song.title,
           meta: `${detail.song.source_type === "suno" ? "Suno Export" : "Local File"} · ${(audioBuffer.sampleRate / 1000).toFixed(1)} kHz · ${formatTimecode(songDuration)}`,
           duration: songDuration,
-          bpm: 108,
+          bpm: loadedTempoMap ? Math.round(loadedTempoMap.bpm_estimate) : 108,
           hasLoadedAudio: true,
         });
         setAudioEngineStatus({
           hasLoadedAudio: true,
-          timeStretchReady: loaded.usingSignalsmithWorklet,
+          timeStretchReady: loadedTimeStretch,
         });
       } catch (err) {
         setErrorMessage(
@@ -243,7 +366,13 @@ export default function SongsAndLessonsPage() {
         setIsLoadingSong(false);
       }
     },
-    [backingGain, loadTrack, setAudioEngineStatus],
+    [
+      backingGain,
+      decodeAndLoadStems,
+      loadTrack,
+      setActiveTempoMap,
+      setAudioEngineStatus,
+    ],
   );
 
   // Hydrate library on mount and auto-select first persisted song
@@ -360,6 +489,11 @@ export default function SongsAndLessonsPage() {
       setMarkers([]);
       setLoops([]);
       setTakes([]);
+      setStems([]);
+      setTempoMap(null);
+      setActiveTempoMap(null);
+      setUseStemPlayback(false);
+      stemBuffersRef.current = {};
       if (updated[0]) {
         await selectSong(updated[0].id);
       }
@@ -445,19 +579,31 @@ export default function SongsAndLessonsPage() {
     const label =
       (customLabel ?? newLoopLabel).trim() ||
       `Loop ${loops.length + 1} (${speed}%)`;
-    const start = Math.max(0, loopStart);
-    const end =
+    let start = Math.max(0, loopStart);
+    let end =
       loopEnd > start + 0.25
         ? loopEnd
         : Math.min(duration, start + Math.min(8, Math.max(0.5, duration - start)));
+
+    if (snapLoopToBars && tempoMap && tempoMap.beats_json.length > 0) {
+      const snapped = snapLoopRangeToBars(
+        start,
+        end,
+        tempoMap.beats_json,
+        duration || activeSong.duration,
+      );
+      start = snapped.startSeconds;
+      end = snapped.endSeconds;
+      setLoopBounds(start, end);
+    }
 
     const res = await fetch(`/api/songs/${activeSong.id}/loops`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         label,
-        start_time: Number(start.toFixed(2)),
-        end_time: Number(end.toFixed(2)),
+        start_time: Number(start.toFixed(3)),
+        end_time: Number(end.toFixed(3)),
         speed: Number((speed / 100).toFixed(2)),
       }),
     });
@@ -655,6 +801,234 @@ export default function SongsAndLessonsPage() {
     setTakeGain(val);
     if (activeTakeId) {
       getStudioPlaybackEngine().setTrackMix(activeTakeId, { gain: val });
+    }
+  };
+
+  // --- M3: 6-Stem Separation & Sample-Aligned Mixer Handlers ---
+  const handleStartStemSeparation = async () => {
+    if (!activeSong) return;
+    setErrorMessage(null);
+    try {
+      const service = getProcessingService();
+      const submitted = await service.submitStemSeparation(
+        activeSong.id,
+        selectedStemModel,
+      );
+      setStemJob(submitted);
+      const completed = await service.waitForJob(submitted.jobId, (snap) => {
+        setStemJob(snap);
+      });
+      const nextStems = completed.result?.stems ?? (await service.listStems(activeSong.id));
+      const freshMix = createDefaultStemMix();
+      setStems(nextStems);
+      setStemMix(freshMix);
+      await decodeAndLoadStems(activeSong.id, nextStems, freshMix);
+      setUseStemPlayback(true);
+      setStatusMessage(
+        `Separated 6 sample-aligned stems (${completed.backend ?? selectedStemModel}). Mute guitar to play along with zero phase drift.`,
+      );
+      void fetchSongsList();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Stem separation failed",
+      );
+    }
+  };
+
+  const handleDeleteStems = async () => {
+    if (!activeSong) return;
+    setErrorMessage(null);
+    try {
+      await getProcessingService().deleteStems(activeSong.id);
+      setStems([]);
+      setStemJob(null);
+      stemBuffersRef.current = {};
+      setUseStemPlayback(false);
+      if (backingBufferRef.current) {
+        const engine = getStudioPlaybackEngine();
+        const pos = engine.getPlaybackTimeSeconds();
+        const wasPlaying = engine.isCurrentlyPlaying();
+        await engine.loadTracks([
+          {
+            id: "backing",
+            name: activeSong.title,
+            buffer: backingBufferRef.current,
+            gain: backingGain,
+          },
+        ]);
+        if (wasPlaying) {
+          await engine.play(pos);
+        } else {
+          engine.seek(pos);
+        }
+      }
+      setStatusMessage("Cleared separated stems and restored original full mix.");
+      void fetchSongsList();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Could not clear stems",
+      );
+    }
+  };
+
+  const handleToggleUseStemPlayback = async (nextUseStems: boolean) => {
+    if (!activeSong) return;
+    setUseStemPlayback(nextUseStems);
+    if (nextUseStems && stems.length > 0) {
+      const readyBuffers = Object.keys(stemBuffersRef.current).length;
+      if (readyBuffers < stems.length) {
+        await decodeAndLoadStems(activeSong.id, stems, stemMix);
+      } else {
+        const tracks: PlaybackTrackSource[] = [];
+        for (const stem of stems) {
+          const buf = stemBuffersRef.current[stem.kind];
+          if (!buf) continue;
+          const ch = stemMix[stem.kind];
+          tracks.push({
+            id: `stem-${stem.kind}`,
+            name: `${stem.kind} stem`,
+            buffer: buf,
+            gain: ch.gain,
+            muted: ch.muted,
+            solo: ch.solo,
+          });
+        }
+        const engine = getStudioPlaybackEngine();
+        const pos = engine.getPlaybackTimeSeconds();
+        const wasPlaying = engine.isCurrentlyPlaying();
+        await engine.loadTracks(tracks);
+        if (wasPlaying) {
+          await engine.play(pos);
+        } else {
+          engine.seek(pos);
+        }
+      }
+      setStatusMessage("Switched playback to sample-aligned 6-stem mixer.");
+    } else if (backingBufferRef.current) {
+      const engine = getStudioPlaybackEngine();
+      const pos = engine.getPlaybackTimeSeconds();
+      const wasPlaying = engine.isCurrentlyPlaying();
+      await engine.loadTracks([
+        {
+          id: "backing",
+          name: activeSong.title,
+          buffer: backingBufferRef.current,
+          gain: backingGain,
+        },
+      ]);
+      if (wasPlaying) {
+        await engine.play(pos);
+      } else {
+        engine.seek(pos);
+      }
+      setStatusMessage("Switched playback to original full mix.");
+    }
+  };
+
+  const pushStemMixToEngine = (nextMix: StemMixStateMap) => {
+    const updates: Record<string, { gain: number; muted: boolean; solo: boolean }> = {};
+    for (const kind of STEM_KINDS) {
+      updates[`stem-${kind}`] = nextMix[kind];
+    }
+    getStudioPlaybackEngine().setAllTrackMixes(updates);
+  };
+
+  const handleChangeStemGain = (kind: StemKind, gain: number) => {
+    setStemMix((prev) => {
+      const next = { ...prev, [kind]: { ...prev[kind], gain } };
+      getStudioPlaybackEngine().setTrackMix(`stem-${kind}`, { gain });
+      return next;
+    });
+  };
+
+  const handleToggleStemMute = (kind: StemKind) => {
+    setStemMix((prev) => {
+      const muted = !prev[kind].muted;
+      const next = { ...prev, [kind]: { ...prev[kind], muted } };
+      getStudioPlaybackEngine().setTrackMix(`stem-${kind}`, { muted });
+      return next;
+    });
+  };
+
+  const handleToggleStemSolo = (kind: StemKind) => {
+    setStemMix((prev) => {
+      const solo = !prev[kind].solo;
+      const next = { ...prev, [kind]: { ...prev[kind], solo } };
+      getStudioPlaybackEngine().setTrackMix(`stem-${kind}`, { solo });
+      return next;
+    });
+  };
+
+  const handlePresetMuteGuitar = () => {
+    const next = applyMuteGuitarPreset(stemMix);
+    setStemMix(next);
+    pushStemMixToEngine(next);
+    setStatusMessage("Guitar stem muted — play along over the remaining band.");
+  };
+
+  const handlePresetSoloGuitar = () => {
+    const next = applySoloGuitarPreset(stemMix);
+    setStemMix(next);
+    pushStemMixToEngine(next);
+    setStatusMessage("Guitar stem soloed for focused listening and transcription.");
+  };
+
+  const handlePresetResetMix = () => {
+    const next = createDefaultStemMix();
+    setStemMix(next);
+    pushStemMixToEngine(next);
+    setStatusMessage("Reset all 6 stem levels to unity.");
+  };
+
+  // --- M3: Beat & Downbeat Tracking + TempoMap Overrides ---
+  const handleDetectBeats = async () => {
+    if (!activeSong) return;
+    setErrorMessage(null);
+    try {
+      const service = getProcessingService();
+      const submitted = await service.submitBeatTracking(activeSong.id);
+      setBeatJob(submitted);
+      const completed = await service.waitForJob(submitted.jobId, (snap) => {
+        setBeatJob(snap);
+      });
+      const nextMap =
+        completed.result?.tempoMap ?? (await service.getTempoMap(activeSong.id));
+      if (nextMap) {
+        setTempoMap(nextMap);
+        setActiveTempoMap(nextMap);
+        setSnapLoopToBars(true);
+        setStatusMessage(
+          `Detected beat grid (${nextMap.bpm_estimate.toFixed(1)} BPM · ${nextMap.time_signature}, ${nextMap.beats_json.length} beats). Metronome & bar-snapping synced.`,
+        );
+      }
+      void fetchSongsList();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Beat & downbeat tracking failed",
+      );
+    }
+  };
+
+  const handleApplyTempoMapOverride = async (
+    override: TempoMapOverrideRequest,
+  ) => {
+    if (!activeSong) return;
+    setErrorMessage(null);
+    try {
+      const updated = await getProcessingService().updateTempoMapOverride(
+        activeSong.id,
+        override,
+      );
+      setTempoMap(updated);
+      setActiveTempoMap(updated);
+      setStatusMessage(
+        `Updated TempoMap (${updated.bpm_estimate.toFixed(1)} BPM · ${updated.time_signature}).`,
+      );
+      void fetchSongsList();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to update TempoMap",
+      );
     }
   };
 
@@ -1024,6 +1398,8 @@ export default function SongsAndLessonsPage() {
                 loopEnd={loopEnd}
                 speed={speed}
                 markers={markers}
+                tempoMap={tempoMap}
+                snapLoopToBars={snapLoopToBars}
                 isRecordingTake={isRecordingTake}
                 canRecordTake={Boolean(activeSong) && !isLoadingSong}
                 timeStretchReady={timeStretchReady}
@@ -1032,10 +1408,48 @@ export default function SongsAndLessonsPage() {
                   setLoopBounds(start, end);
                   if (enable) setLoopEnabled(true);
                 }}
+                onToggleSnapLoopToBars={() =>
+                  setSnapLoopToBars((prev) => !prev)
+                }
                 onQuickSaveLoop={() => void handleCreateLoop()}
                 onQuickAddMarker={() => void handleCreateMarker()}
                 onSpeedPreset={(pct) => setSpeed(pct)}
                 onToggleRecordTake={() => void handleToggleRecordTake()}
+              />
+
+              {/* M3: 6-Stem Separation & Sample-Aligned Mixer */}
+              <StemMixerPanel
+                stems={stems}
+                mixState={stemMix}
+                useStemPlayback={useStemPlayback}
+                selectedModel={selectedStemModel}
+                activeJob={stemJob}
+                isDecodingStems={isDecodingStems}
+                mlWorkerStatus={mlWorkerStatus}
+                onSelectModel={setSelectedStemModel}
+                onStartSeparation={() => void handleStartStemSeparation()}
+                onDeleteStems={() => void handleDeleteStems()}
+                onToggleUseStemPlayback={(useStems) =>
+                  void handleToggleUseStemPlayback(useStems)
+                }
+                onChangeStemGain={handleChangeStemGain}
+                onToggleStemMute={handleToggleStemMute}
+                onToggleStemSolo={handleToggleStemSolo}
+                onPresetMuteGuitar={handlePresetMuteGuitar}
+                onPresetSoloGuitar={handlePresetSoloGuitar}
+                onPresetResetMix={handlePresetResetMix}
+              />
+
+              {/* M3: Offline Beat & Downbeat Tracking + TempoMap Overrides */}
+              <BeatGridPanel
+                tempoMap={tempoMap}
+                activeJob={beatJob}
+                snapLoopToBars={snapLoopToBars}
+                onDetectBeats={() => void handleDetectBeats()}
+                onToggleSnapLoopToBars={() =>
+                  setSnapLoopToBars((prev) => !prev)
+                }
+                onApplyOverride={handleApplyTempoMapOverride}
               />
 
               {/* Markers & Loops CRUD Panels */}

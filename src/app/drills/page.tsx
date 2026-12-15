@@ -1,5 +1,6 @@
 import { Activity, AudioLines, Timer, Waves } from "lucide-react";
 import { LiveTuner } from "@/components/studio/LiveTuner";
+import { MetronomePanel } from "@/components/studio/MetronomePanel";
 import { TakeAnalyzerPanel } from "@/components/studio/TakeAnalyzerPanel";
 
 const MVP_DRILLS = [
@@ -57,6 +58,8 @@ export default function DrillsPage() {
       </header>
 
       <LiveTuner compact />
+
+      <MetronomePanel />
 
       <TakeAnalyzerPanel />
 

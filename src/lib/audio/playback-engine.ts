@@ -8,6 +8,7 @@ import {
   computeTrackEffectiveGains,
   type LoopRegionConfig,
   type SyncedTrackSpec,
+  type TempoMapPlaybackAnchor,
 } from "@/core";
 import {
   ensureStudioAudioContextRunning,
@@ -86,6 +87,23 @@ export class StudioPlaybackEngine {
 
   public isLoaded(): boolean {
     return this.tracks.length > 0;
+  }
+
+  public isCurrentlyPlaying(): boolean {
+    return this.isPlaying;
+  }
+
+  public getClockAnchor(): TempoMapPlaybackAnchor | null {
+    if (!this.isPlaying || this.tracks.length === 0) return null;
+    return {
+      anchorInputTimeSeconds: this.anchorInputTimeSeconds,
+      anchorContextTimeSeconds: this.anchorContextTimeSeconds,
+      speedRatio: this.speedRatio,
+      loopEnabled:
+        this.loop.enabled && this.loop.endSeconds > this.loop.startSeconds + 0.05,
+      loopStartSeconds: this.loop.startSeconds,
+      loopEndSeconds: this.loop.endSeconds,
+    };
   }
 
   public isUsingTimeStretchWorklet(): boolean {
@@ -249,6 +267,19 @@ export class StudioPlaybackEngine {
     this.applyTrackMixGains();
   }
 
+  public setAllTrackMixes(
+    updates: Record<string, { gain?: number; muted?: boolean; solo?: boolean }>,
+  ): void {
+    for (const track of this.tracks) {
+      const patch = updates[track.spec.id];
+      if (!patch) continue;
+      if (patch.gain !== undefined) track.spec.gain = patch.gain;
+      if (patch.muted !== undefined) track.spec.muted = patch.muted;
+      if (patch.solo !== undefined) track.spec.solo = patch.solo;
+    }
+    this.applyTrackMixGains();
+  }
+
   private applyTrackMixGains(): void {
     const ctx = getStudioAudioContext();
     const gains = computeTrackEffectiveGains(this.tracks.map((t) => t.spec));
@@ -283,8 +314,9 @@ export class StudioPlaybackEngine {
       startInput = 0;
     }
 
-    // Small lookahead allows Signalsmith Stretch to schedule all tracks synchronously
-    const lookahead = Math.max(0.025, Math.min(0.08, this.workletLatencySeconds));
+    // Small lookahead allows Signalsmith Stretch to schedule all tracks (including 6 stems) synchronously
+    const minLookahead = this.tracks.length > 2 ? 0.04 : 0.025;
+    const lookahead = Math.max(minLookahead, Math.min(0.09, this.workletLatencySeconds));
     const scheduleTime = ctx.currentTime + lookahead;
 
     this.anchorInputTimeSeconds = startInput;
@@ -304,22 +336,24 @@ export class StudioPlaybackEngine {
       );
     }
 
-    for (const track of this.tracks) {
-      if (track.stretchNode) {
-        await track.stretchNode.schedule({
-          output: scheduleTime,
-          active: true,
-          input: startInput,
-          rate: this.speedRatio,
-          semitones: 0,
-          tonalityHz: 8000,
-          loopStart: loopActive ? this.loop.startSeconds : 0,
-          loopEnd: loopActive ? this.loop.endSeconds : 0,
-        });
-      } else {
-        this.startFallbackSource(ctx, track, scheduleTime, startInput, loopActive);
-      }
-    }
+    await Promise.all(
+      this.tracks.map(async (track) => {
+        if (track.stretchNode) {
+          await track.stretchNode.schedule({
+            output: scheduleTime,
+            active: true,
+            input: startInput,
+            rate: this.speedRatio,
+            semitones: 0,
+            tonalityHz: 8000,
+            loopStart: loopActive ? this.loop.startSeconds : 0,
+            loopEnd: loopActive ? this.loop.endSeconds : 0,
+          });
+        } else {
+          this.startFallbackSource(ctx, track, scheduleTime, startInput, loopActive);
+        }
+      }),
+    );
   }
 
   private startFallbackSource(
@@ -405,7 +439,8 @@ export class StudioPlaybackEngine {
 
     const ctx = getStudioAudioContext();
     if (!ctx) return;
-    const scheduleTime = ctx.currentTime + 0.02;
+    const lookahead = this.tracks.length > 2 ? 0.035 : 0.02;
+    const scheduleTime = ctx.currentTime + lookahead;
     this.anchorInputTimeSeconds = clamped;
     this.anchorContextTimeSeconds = scheduleTime;
 
@@ -440,7 +475,8 @@ export class StudioPlaybackEngine {
 
     const ctx = getStudioAudioContext();
     if (!ctx) return;
-    const scheduleTime = ctx.currentTime + 0.02;
+    const lookahead = this.tracks.length > 2 ? 0.035 : 0.02;
+    const scheduleTime = ctx.currentTime + lookahead;
     this.anchorInputTimeSeconds = currentPos;
     this.anchorContextTimeSeconds = scheduleTime;
 
@@ -487,7 +523,8 @@ export class StudioPlaybackEngine {
       this.loop.enabled && (currentPos < start || currentPos >= end)
         ? start
         : currentPos;
-    const scheduleTime = ctx.currentTime + 0.02;
+    const lookahead = this.tracks.length > 2 ? 0.035 : 0.02;
+    const scheduleTime = ctx.currentTime + lookahead;
     this.anchorInputTimeSeconds = targetPos;
     this.anchorContextTimeSeconds = scheduleTime;
 

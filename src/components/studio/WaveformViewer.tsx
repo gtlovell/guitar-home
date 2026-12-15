@@ -13,6 +13,7 @@ import {
   BookmarkPlus,
   Circle,
   Gauge,
+  Grid2x2,
   Repeat,
   Square,
   ZoomIn,
@@ -21,7 +22,9 @@ import {
 } from "lucide-react";
 import {
   sampleVisibleWaveformColumns,
+  snapLoopRangeToBars,
   type Marker,
+  type TempoMap,
   type WaveformPyramid,
 } from "@/core";
 import { formatPreciseTimecode } from "@/lib/transport/transport-store";
@@ -35,11 +38,14 @@ export interface WaveformViewerProps {
   loopEnd: number;
   speed: number;
   markers: readonly Marker[];
+  tempoMap?: TempoMap | null;
+  snapLoopToBars?: boolean;
   isRecordingTake: boolean;
   canRecordTake: boolean;
   timeStretchReady: boolean;
   onSeek: (seconds: number) => void;
   onLoopRangeChange: (start: number, end: number, enableLoop?: boolean) => void;
+  onToggleSnapLoopToBars?: () => void;
   onQuickSaveLoop: () => void;
   onQuickAddMarker: () => void;
   onSpeedPreset: (percent: number) => void;
@@ -62,11 +68,14 @@ export function WaveformViewer({
   loopEnd,
   speed,
   markers,
+  tempoMap = null,
+  snapLoopToBars = false,
   isRecordingTake,
   canRecordTake,
   timeStretchReady,
   onSeek,
   onLoopRangeChange,
+  onToggleSnapLoopToBars,
   onQuickSaveLoop,
   onQuickAddMarker,
   onSpeedPreset,
@@ -187,11 +196,22 @@ export function WaveformViewer({
       // Single click -> seek playhead
       onSeek(endSec);
     } else {
-      // Drag selection -> set A/B loop bounds & jump to loop start
-      const start = Math.min(dragSelection.anchorSeconds, endSec);
-      const end = Math.max(dragSelection.anchorSeconds, endSec);
-      onLoopRangeChange(start, end, true);
-      onSeek(start);
+      // Drag selection -> set A/B loop bounds (snapping to bars when enabled) & jump to loop start
+      const rawStart = Math.min(dragSelection.anchorSeconds, endSec);
+      const rawEnd = Math.max(dragSelection.anchorSeconds, endSec);
+      if (snapLoopToBars && tempoMap && tempoMap.beats_json.length > 0) {
+        const snapped = snapLoopRangeToBars(
+          rawStart,
+          rawEnd,
+          tempoMap.beats_json,
+          safeDuration,
+        );
+        onLoopRangeChange(snapped.startSeconds, snapped.endSeconds, true);
+        onSeek(snapped.startSeconds);
+      } else {
+        onLoopRangeChange(rawStart, rawEnd, true);
+        onSeek(rawStart);
+      }
     }
     setDragSelection(null);
   };
@@ -263,6 +283,34 @@ export function WaveformViewer({
       ctx.lineTo(x + 0.5, height);
       ctx.stroke();
       ctx.fillText(formatPreciseTimecode(t), x + 4, 14);
+    }
+
+    // TempoMap Bar & Beat Gridlines
+    if (tempoMap && tempoMap.beats_json.length > 0) {
+      let lastBarLabelX = -100;
+      for (const b of tempoMap.beats_json) {
+        if (b.time < viewStartSeconds || b.time > viewEndSeconds) continue;
+        const x = ((b.time - viewStartSeconds) / viewSpanSeconds) * width;
+        const isDownbeat = b.beat === 1;
+
+        ctx.strokeStyle = isDownbeat
+          ? "rgba(240, 160, 75, 0.42)"
+          : "rgba(92, 140, 145, 0.2)";
+        ctx.lineWidth = isDownbeat ? 1.25 : 1;
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5, rulerHeight);
+        ctx.lineTo(x + 0.5, height);
+        ctx.stroke();
+
+        if (isDownbeat && x - lastBarLabelX >= 28) {
+          ctx.fillStyle = "#f0a04b";
+          ctx.font = "600 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillText(`B${b.bar}`, x + 3, height - 4);
+          lastBarLabelX = x;
+        }
+      }
+      ctx.lineWidth = 1;
+      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
     }
 
     // Named Marker overlays
@@ -390,6 +438,7 @@ export function WaveformViewer({
     loopStart,
     loopEnd,
     markers,
+    tempoMap,
     dragSelection,
   ]);
 
@@ -503,6 +552,40 @@ export function WaveformViewer({
             <Gauge aria-hidden="true" className="h-3.5 w-3.5" />
             <span>{speed === 60 ? "60% Active" : "60% Slowdown"}</span>
           </button>
+
+          {onToggleSnapLoopToBars ? (
+            <button
+              type="button"
+              onClick={onToggleSnapLoopToBars}
+              disabled={!tempoMap}
+              aria-pressed={Boolean(snapLoopToBars && tempoMap)}
+              data-testid="waveform-snap-bars"
+              title={
+                tempoMap
+                  ? "Snap A/B loop selections to detected bar boundaries"
+                  : "Detect beats first to enable bar-snapped looping"
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium disabled:opacity-40"
+              style={{
+                backgroundColor:
+                  snapLoopToBars && tempoMap
+                    ? "var(--studio-accent-soft)"
+                    : "var(--studio-rail)",
+                border: `1px solid ${
+                  snapLoopToBars && tempoMap
+                    ? "var(--studio-accent)"
+                    : "var(--studio-border)"
+                }`,
+                color:
+                  snapLoopToBars && tempoMap
+                    ? "var(--studio-accent)"
+                    : "var(--studio-ink-secondary)",
+              }}
+            >
+              <Grid2x2 aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Snap Bars</span>
+            </button>
+          ) : null}
 
           <button
             type="button"

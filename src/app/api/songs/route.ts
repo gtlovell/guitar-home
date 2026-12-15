@@ -26,6 +26,10 @@ export async function GET() {
     markerCount: repository.markers.listBySong(song.id).length,
     loopCount: repository.loops.listBySong(song.id).length,
     takeCount: repository.attempts.listByTarget("song", song.id).length,
+    stemCount: repository.stems.listBySong(song.id).length,
+    hasTempoMap:
+      Boolean(song.tempo_map_id) ||
+      repository.tempoMaps.listBySong(song.id).length > 0,
   }));
 
   return NextResponse.json({ songs: enriched });

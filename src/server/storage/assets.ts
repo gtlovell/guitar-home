@@ -48,6 +48,41 @@ export function getMimeTypeForAudioPath(filePath: string): string {
 
 const ACTIVE_DEVICE_PREF_KEY = "settings/active-device-profile.json";
 const AUDIO_DETECTION_SETTINGS_KEY = "settings/audio-detection.json";
+const ML_WORKER_SETTINGS_KEY = "settings/ml-worker.json";
+
+export async function getConfiguredMlWorkerUrl(): Promise<string> {
+  const defaultUrl = process.env.ML_WORKER_URL || "http://127.0.0.1:8765";
+  const store = getServerAssetStore();
+  const asset = await store.get(ML_WORKER_SETTINGS_KEY);
+  if (!asset) return defaultUrl;
+  try {
+    const parsed = JSON.parse(Buffer.from(asset.data).toString("utf8")) as {
+      url?: unknown;
+    };
+    if (
+      typeof parsed.url === "string" &&
+      /^https?:\/\/.+/.test(parsed.url.trim())
+    ) {
+      return parsed.url.trim().replace(/\/$/, "");
+    }
+  } catch {
+    // Fall back to env default
+  }
+  return defaultUrl;
+}
+
+export async function setConfiguredMlWorkerUrl(url: string): Promise<string> {
+  const trimmed = url.trim().replace(/\/$/, "");
+  if (!/^https?:\/\/.+/.test(trimmed)) {
+    throw new Error("ML Worker URL must start with http:// or https://");
+  }
+  const store = getServerAssetStore();
+  const payload = Buffer.from(JSON.stringify({ url: trimmed }, null, 2), "utf8");
+  await store.put(ML_WORKER_SETTINGS_KEY, new Uint8Array(payload), {
+    contentType: "application/json",
+  });
+  return trimmed;
+}
 
 export interface StoredAudioDetectionSettings {
   noiseGateDb: number;

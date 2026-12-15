@@ -46,6 +46,8 @@ interface HealthResponse {
   mlWorker: {
     status: "connected" | "offline";
     url: string;
+    device?: string;
+    version?: string;
   };
   aiPolicy: {
     allowedProviders: string[];
@@ -110,6 +112,10 @@ export default function AudioAndSettingsPage() {
   const [isCalibratingGate, setIsCalibratingGate] = useState(false);
   const [gateCalibrationResult, setGateCalibrationResult] =
     useState<NoiseGateCalibrationResult | null>(null);
+  const [mlWorkerUrlDraft, setMlWorkerUrlDraft] = useState(
+    "http://127.0.0.1:8765",
+  );
+  const [isSavingWorkerUrl, setIsSavingWorkerUrl] = useState(false);
 
   const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
   const setActiveDeviceProfile = useTransportStore(
@@ -194,6 +200,7 @@ export default function AudioAndSettingsPage() {
       .then((data) => {
         if (!cancelled && data) {
           setHealth(data);
+          setMlWorkerUrlDraft(data.mlWorker.url);
           setMlWorkerState(data.mlWorker.status, data.mlWorker.url);
         }
       })
@@ -204,6 +211,40 @@ export default function AudioAndSettingsPage() {
       unsubMeter();
     };
   }, [fetchProfiles, scanDevices, setMlWorkerState]);
+
+  const handleSaveMlWorkerUrl = async () => {
+    setErrorMessage(null);
+    setIsSavingWorkerUrl(true);
+    try {
+      const res = await fetch("/api/ml-worker-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: mlWorkerUrlDraft }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || "Could not save ML Worker URL");
+      }
+      const healthRes = await fetch("/api/health", { cache: "no-store" });
+      if (healthRes.ok) {
+        const data = (await healthRes.json()) as HealthResponse;
+        setHealth(data);
+        setMlWorkerUrlDraft(data.mlWorker.url);
+        setMlWorkerState(data.mlWorker.status, data.mlWorker.url);
+        setStatusMessage(
+          data.mlWorker.status === "connected"
+            ? `Connected to ML Worker at ${data.mlWorker.url} (${data.mlWorker.device?.toUpperCase() ?? "CPU"}).`
+            : `Saved ML Worker URL (${data.mlWorker.url}). Worker currently offline — local DSP fallback active.`,
+        );
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to save ML Worker URL",
+      );
+    } finally {
+      setIsSavingWorkerUrl(false);
+    }
+  };
 
   const handleArmToggle = async () => {
     setErrorMessage(null);
@@ -1340,10 +1381,50 @@ export default function AudioAndSettingsPage() {
               >
                 {health
                   ? health.mlWorker.status === "connected"
-                    ? `Connected (${health.mlWorker.url})`
-                    : "Offline - Browser fallback"
+                    ? `Connected (${health.mlWorker.url}${health.mlWorker.device ? ` · ${health.mlWorker.device.toUpperCase()}` : ""})`
+                    : "Offline - Browser/DSP fallback"
                   : "Checking..."}
               </dd>
+            </div>
+
+            <div
+              className="flex flex-wrap items-center gap-2 pb-2.5"
+              style={{ borderBottom: "1px solid var(--studio-border)" }}
+            >
+              <label
+                htmlFor="ml-worker-url-input"
+                className="text-[11px]"
+                style={{ color: "var(--studio-ink-muted)" }}
+              >
+                Worker Endpoint
+              </label>
+              <input
+                id="ml-worker-url-input"
+                data-testid="ml-worker-url-input"
+                type="url"
+                value={mlWorkerUrlDraft}
+                onChange={(e) => setMlWorkerUrlDraft(e.target.value)}
+                className="h-7 min-w-[180px] flex-1 rounded px-2 font-mono text-xs"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: "1px solid var(--studio-border-strong)",
+                  color: "var(--studio-ink)",
+                }}
+              />
+              <button
+                type="button"
+                disabled={isSavingWorkerUrl}
+                onClick={() => void handleSaveMlWorkerUrl()}
+                data-testid="ml-worker-url-save"
+                className="h-7 rounded px-2.5 text-xs font-medium disabled:opacity-45"
+                style={{
+                  backgroundColor: "var(--studio-rail)",
+                  border: "1px solid var(--studio-border-strong)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                {isSavingWorkerUrl ? "Checking..." : "Save & Ping"}
+              </button>
             </div>
 
             <div className="flex items-center justify-between gap-2">

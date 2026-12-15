@@ -1,12 +1,16 @@
 import { NextResponse } from "next/server";
 import { ENTITY_TABLE_NAMES } from "@/core";
 import { getServerStorage } from "@/server/storage/sqlite-adapter";
+import { getConfiguredMlWorkerUrl } from "@/server/storage/assets";
 
 export const dynamic = "force-dynamic";
 
 async function checkMlWorker(workerUrl: string): Promise<{
   status: "connected" | "offline";
   url: string;
+  device?: string;
+  version?: string;
+  backends?: Record<string, Record<string, boolean>>;
 }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 750);
@@ -15,9 +19,20 @@ async function checkMlWorker(workerUrl: string): Promise<{
       signal: controller.signal,
       cache: "no-store",
     });
+    if (!response.ok) {
+      return { status: "offline", url: workerUrl };
+    }
+    const payload = (await response.json().catch(() => ({}))) as {
+      device?: string;
+      version?: string;
+      backends?: Record<string, Record<string, boolean>>;
+    };
     return {
-      status: response.ok ? "connected" : "offline",
+      status: "connected",
       url: workerUrl,
+      device: payload.device,
+      version: payload.version,
+      backends: payload.backends,
     };
   } catch {
     return { status: "offline", url: workerUrl };
@@ -27,7 +42,7 @@ async function checkMlWorker(workerUrl: string): Promise<{
 }
 
 export async function GET() {
-  const workerUrl = process.env.ML_WORKER_URL || "http://127.0.0.1:8765";
+  const workerUrl = await getConfiguredMlWorkerUrl();
 
   const [storage, mlWorker] = await Promise.all([
     getServerStorage(),

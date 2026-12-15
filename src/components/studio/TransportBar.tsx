@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import type { CSSProperties } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import {
   Cable,
   Gauge,
@@ -10,7 +10,9 @@ import {
   Repeat,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
 } from "lucide-react";
+import { MetronomePanel } from "./MetronomePanel";
 import {
   formatTimecode,
   useTransportStore,
@@ -38,7 +40,34 @@ export function TransportBar() {
   const loopEnd = useTransportStore((s) => s.loopEnd);
   const metronomeEnabled = useTransportStore((s) => s.metronomeEnabled);
   const bpm = useTransportStore((s) => s.bpm);
+  const timeSignature = useTransportStore((s) => s.timeSignature);
+  const gapClickEnabled = useTransportStore((s) => s.gapClickEnabled);
+  const isGapSilent = useTransportStore((s) => s.isGapSilent);
   const currentBeat = useTransportStore((s) => s.currentBeat);
+  const metronomePopoverId = useId();
+  const metronomeContainerRef = useRef<HTMLDivElement | null>(null);
+  const [metronomeOpen, setMetronomeOpen] = useState(false);
+
+  useEffect(() => {
+    if (!metronomeOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMetronomeOpen(false);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        metronomeContainerRef.current &&
+        !metronomeContainerRef.current.contains(e.target as Node)
+      ) {
+        setMetronomeOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [metronomeOpen]);
   const inputLevelDb = useTransportStore((s) => s.inputLevelDb);
   const inputClipping = useTransportStore((s) => s.inputClipping);
   const livePitchNoteName = useTransportStore((s) => s.livePitchNoteName);
@@ -342,49 +371,109 @@ export function TransportBar() {
             </button>
           </div>
 
-          {/* Metronome toggle + beat LEDs */}
-          <button
-            type="button"
-            onClick={toggleMetronome}
-            aria-label="Toggle metronome"
-            aria-pressed={metronomeEnabled}
-            data-testid="transport-metronome"
-            title="Toggle metronome (M)"
-            className="inline-flex h-8 items-center gap-2 rounded-md px-2.5 text-xs font-medium transition-colors duration-150"
-            style={{
-              backgroundColor: metronomeEnabled
-                ? "var(--studio-accent-soft)"
-                : "var(--studio-surface)",
-              border: `1px solid ${
-                metronomeEnabled
+          {/* Metronome toggle + beat LEDs + settings drawer */}
+          <div ref={metronomeContainerRef} className="relative flex items-center gap-1">
+            <button
+              type="button"
+              onClick={toggleMetronome}
+              aria-label="Toggle metronome"
+              aria-pressed={metronomeEnabled}
+              data-testid="transport-metronome"
+              title="Toggle metronome (M)"
+              className="inline-flex h-8 items-center gap-2 rounded-md px-2.5 text-xs font-medium transition-colors duration-150"
+              style={{
+                backgroundColor: metronomeEnabled
+                  ? "var(--studio-accent-soft)"
+                  : "var(--studio-surface)",
+                border: `1px solid ${
+                  metronomeEnabled
+                    ? "var(--studio-accent)"
+                    : "var(--studio-border)"
+                }`,
+                color: metronomeEnabled
                   ? "var(--studio-accent)"
-                  : "var(--studio-border)"
-              }`,
-              color: metronomeEnabled
-                ? "var(--studio-accent)"
-                : "var(--studio-ink-secondary)",
-            }}
-          >
-            <span className="font-mono tabular-nums">{bpm} BPM</span>
-            <span className="flex items-center gap-0.5" aria-hidden="true">
-              {[1, 2, 3, 4].map((beat) => {
-                const active = metronomeEnabled && currentBeat === beat;
-                return (
-                  <span
-                    key={beat}
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{
-                      backgroundColor: active
-                        ? beat === 1
-                          ? "var(--studio-primary-text)"
-                          : "var(--studio-accent)"
-                        : "var(--studio-border-strong)",
-                    }}
-                  />
-                );
-              })}
-            </span>
-          </button>
+                  : "var(--studio-ink-secondary)",
+              }}
+            >
+              <span className="font-mono tabular-nums">{bpm} BPM</span>
+              {gapClickEnabled ? (
+                <span
+                  className="rounded px-1 font-mono text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: isGapSilent
+                      ? "var(--studio-surface-hover)"
+                      : "var(--studio-primary)",
+                    color: isGapSilent
+                      ? "var(--studio-ink-muted)"
+                      : "var(--studio-primary-fg)",
+                  }}
+                >
+                  GAP
+                </span>
+              ) : null}
+              <span className="flex items-center gap-0.5" aria-hidden="true">
+                {Array.from(
+                  { length: Math.min(8, Math.max(1, timeSignature[0])) },
+                  (_, idx) => idx + 1,
+                ).map((beat) => {
+                  const active =
+                    metronomeEnabled && !isGapSilent && currentBeat === beat;
+                  return (
+                    <span
+                      key={beat}
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{
+                        backgroundColor: active
+                          ? beat === 1
+                            ? "var(--studio-primary-text)"
+                            : "var(--studio-accent)"
+                          : "var(--studio-border-strong)",
+                      }}
+                    />
+                  );
+                })}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMetronomeOpen((open) => !open)}
+              aria-label="Configure metronome subdivisions, accents, and gap-click"
+              aria-expanded={metronomeOpen}
+              aria-controls={metronomePopoverId}
+              data-testid="transport-metronome-settings"
+              title="Metronome settings (subdivisions, accents, gap-click)"
+              className="flex h-8 w-8 items-center justify-center rounded-md transition-colors duration-150"
+              style={{
+                backgroundColor: metronomeOpen
+                  ? "var(--studio-accent-soft)"
+                  : "var(--studio-surface)",
+                border: `1px solid ${
+                  metronomeOpen ? "var(--studio-accent)" : "var(--studio-border)"
+                }`,
+                color: metronomeOpen
+                  ? "var(--studio-accent)"
+                  : "var(--studio-ink-secondary)",
+              }}
+            >
+              <SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5" />
+            </button>
+
+            {metronomeOpen ? (
+              <div
+                id={metronomePopoverId}
+                role="dialog"
+                aria-label="Metronome settings"
+                className="absolute right-0 bottom-11 z-50 rounded-xl shadow-2xl"
+                style={{
+                  backgroundColor: "var(--studio-rail)",
+                  border: "1px solid var(--studio-border-strong)",
+                }}
+              >
+                <MetronomePanel compact />
+              </div>
+            ) : null}
+          </div>
 
           {/* Live DI input level meter */}
           <div
