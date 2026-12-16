@@ -219,4 +219,86 @@ test.describe("Milestone 1: Song Library, Playback Engine & Latency Calibration"
       }
     }
   });
+
+  test("detects Focusrite Scarlett Solo after mic permission grant and on hot-plug devicechange", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      let granted = false;
+      let hotPlugged = false;
+      const listeners = new Set<() => void>();
+
+      const fakeMediaDevices = {
+        getUserMedia: async () => {
+          granted = true;
+          return {
+            getTracks: () => [{ stop: () => undefined }],
+          };
+        },
+        enumerateDevices: async () => {
+          if (!granted) {
+            return [{ kind: "audioinput", deviceId: "", label: "", groupId: "" }];
+          }
+          const list = [
+            {
+              kind: "audioinput",
+              deviceId: "default",
+              label: "Default - MacBook Pro Microphone",
+              groupId: "g-builtin",
+            },
+            {
+              kind: "audioinput",
+              deviceId: "builtin-mic",
+              label: "MacBook Pro Microphone (Built-in)",
+              groupId: "g-builtin",
+            },
+          ];
+          if (hotPlugged) {
+            list.push({
+              kind: "audioinput",
+              deviceId: "focusrite-scarlett-solo-id",
+              label: "Scarlett Solo USB",
+              groupId: "g-scarlett",
+            });
+          }
+          return list;
+        },
+        addEventListener: (type: string, fn: () => void) => {
+          if (type === "devicechange") listeners.add(fn);
+        },
+        removeEventListener: (type: string, fn: () => void) => {
+          if (type === "devicechange") listeners.delete(fn);
+        },
+      };
+
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: fakeMediaDevices,
+      });
+
+      (window as unknown as { __plugScarlettSolo?: () => void }).__plugScarlettSolo = () => {
+        hotPlugged = true;
+        for (const fn of listeners) fn();
+      };
+    });
+
+    await page.goto("/settings");
+    await expect(page.getByTestId("di-permission-prompt")).toBeVisible();
+
+    // Grant mic access via Detect USB Interfaces
+    await page.getByTestId("allow-mic-scan-btn").click();
+    await expect(page.getByTestId("di-permission-prompt")).toHaveCount(0);
+
+    // Simulate plugging in Focusrite Scarlett Solo -> devicechange auto-detects and selects it
+    await page.evaluate(() => {
+      (window as unknown as { __plugScarlettSolo?: () => void }).__plugScarlettSolo?.();
+    });
+
+    await expect(page.getByTestId("di-device-select")).toHaveValue(
+      "focusrite-scarlett-solo-id",
+    );
+    await expect(page.getByTestId("di-device-select")).toContainText(
+      "Scarlett Solo USB",
+    );
+  });
 });

@@ -10,11 +10,30 @@ export interface FretboardMarker {
 const STRING_LABELS = ["e", "B", "G", "D", "A", "E"] as const;
 const INLAY_FRETS = new Set([3, 5, 7, 9, 12, 15, 17, 19, 21, 24]);
 
-const ROLE_COLORS: Record<FretboardMarker["role"], { fill: string; text: string }> = {
-  root: { fill: "var(--studio-success)", text: "oklch(0.10 0 0)" },
-  chord_tone: { fill: "var(--studio-accent)", text: "oklch(0.10 0 0)" },
-  bend: { fill: "var(--studio-primary)", text: "var(--studio-primary-fg)" },
-  scale: { fill: "var(--studio-surface-hover)", text: "var(--studio-ink)" },
+const ROLE_COLORS: Record<
+  FretboardMarker["role"],
+  { fill: string; stroke: string; text: string }
+> = {
+  root: {
+    fill: "var(--studio-success)",
+    stroke: "oklch(0.90 0.12 150)",
+    text: "oklch(0.10 0 0)",
+  },
+  chord_tone: {
+    fill: "var(--studio-accent)",
+    stroke: "oklch(0.88 0.10 196)",
+    text: "oklch(0.10 0 0)",
+  },
+  bend: {
+    fill: "var(--studio-primary)",
+    stroke: "oklch(0.84 0.14 48)",
+    text: "var(--studio-primary-fg)",
+  },
+  scale: {
+    fill: "oklch(0.32 0.012 250)",
+    stroke: "oklch(0.60 0.018 250)",
+    text: "oklch(0.96 0 0)",
+  },
 };
 
 export function FretboardPreview({
@@ -32,11 +51,11 @@ export function FretboardPreview({
 }) {
   const fretCount = endFret - startFret;
   const width = 920;
-  const height = 186;
-  const leftPad = 42;
+  const height = 200;
+  const leftPad = 46;
   const rightPad = 18;
-  const topPad = 24;
-  const bottomPad = 28;
+  const topPad = 26;
+  const bottomPad = 30;
   const boardW = width - leftPad - rightPad;
   const boardH = height - topPad - bottomPad;
   const fretW = boardW / fretCount;
@@ -91,6 +110,18 @@ export function FretboardPreview({
               Bend / Target
             </span>
           </span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className="h-2.5 w-2.5 rounded-full"
+              style={{
+                backgroundColor: "oklch(0.32 0.012 250)",
+                border: "1px solid oklch(0.60 0.018 250)",
+              }}
+            />
+            <span style={{ color: "var(--studio-ink-secondary)" }}>
+              Scale
+            </span>
+          </span>
         </div>
       </div>
 
@@ -134,22 +165,22 @@ export function FretboardPreview({
                       <circle
                         cx={x - fretW / 2}
                         cy={topPad + stringGap * 1.5}
-                        r={3.5}
-                        fill="oklch(0.25 0 0)"
+                        r={3.8}
+                        fill="oklch(0.44 0.012 80)"
                       />
                       <circle
                         cx={x - fretW / 2}
                         cy={topPad + stringGap * 3.5}
-                        r={3.5}
-                        fill="oklch(0.25 0 0)"
+                        r={3.8}
+                        fill="oklch(0.44 0.012 80)"
                       />
                     </>
                   ) : (
                     <circle
                       cx={x - fretW / 2}
                       cy={topPad + boardH / 2}
-                      r={3.5}
-                      fill="oklch(0.25 0 0)"
+                      r={3.8}
+                      fill="oklch(0.42 0.012 80)"
                     />
                   )
                 ) : null}
@@ -216,17 +247,23 @@ export function FretboardPreview({
                   <circle
                     cx={cx}
                     cy={cy}
+                    r={11.5}
+                    fill="oklch(0.125 0 0)"
+                  />
+                  <circle
+                    cx={cx}
+                    cy={cy}
                     r={10.5}
                     fill={palette.fill}
-                    stroke="oklch(0.08 0 0)"
-                    strokeWidth={1.5}
+                    stroke={palette.stroke}
+                    strokeWidth={1.35}
                   />
                   <text
                     x={cx}
                     y={cy + 3.5}
                     textAnchor="middle"
                     fontSize={10}
-                    fontWeight={600}
+                    fontWeight={700}
                     fontFamily="var(--font-mono)"
                     fill={palette.text}
                   >

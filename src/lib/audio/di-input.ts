@@ -24,6 +24,121 @@ export interface AudioInputDeviceOption {
   deviceId: string;
   label: string;
   groupId: string;
+  hasLabel: boolean;
+  isExternalInterface: boolean;
+}
+
+export type AudioDevicePermissionState =
+  | "granted"
+  | "prompt"
+  | "denied"
+  | "unknown"
+  | "unavailable";
+
+export interface AudioDeviceScanResult {
+  devices: AudioInputDeviceOption[];
+  permissionState: AudioDevicePermissionState;
+  labelsHidden: boolean;
+  error: string | null;
+}
+
+const EXTERNAL_INTERFACE_PATTERN =
+  /\b(focusrite|scarlett|clarett|saffire|usb\s*audio|audio\s*interface|volt\s*\d|ssl\s*\d|motu|apollo|universal\s*audio|uad|presonus|audiobox|steinberg|ur\d+|behringer|umc\d+|audient|id\d+|evo\s*\d|komplete|roland|boss|line\s*6|helix|pod\s*go|kemper|fractal|axe-?fx|quad\s*cortex|neural\s*dsp|irig|apogee|rme|babyface|fireface|m-?audio|tascam|zoom|mackie|solid\s*state|guitar\s*link|dry\s*di)\b/i;
+
+const BUILTIN_MIC_PATTERN =
+  /\b(macbook|built-?in|internal\s*mic|iphone|ipad|continuity|airpods|bluetooth|teams|zoomaudio|blackhole|virtual)\b/i;
+
+export function isExternalAudioInterfaceLabel(label: string): boolean {
+  const trimmed = label.trim();
+  if (!trimmed) return false;
+  if (EXTERNAL_INTERFACE_PATTERN.test(trimmed)) return true;
+  if (BUILTIN_MIC_PATTERN.test(trimmed)) return false;
+  return /\busb\b/i.test(trimmed);
+}
+
+export function choosePreferredAudioInputDevice(
+  devices: readonly AudioInputDeviceOption[],
+  options?: {
+    currentDeviceId?: string;
+    savedProfileName?: string | null;
+    preferExternalOnFreshScan?: boolean;
+  },
+): AudioInputDeviceOption | null {
+  if (devices.length === 0) return null;
+
+  const currentId = options?.currentDeviceId ?? "";
+  const preferExternal = Boolean(options?.preferExternalOnFreshScan);
+  const currentMatch =
+    currentId !== ""
+      ? devices.find((d) => d.deviceId === currentId) ?? null
+      : null;
+
+  // Keep user's explicit non-default hardware selection when it is still connected
+  if (
+    currentMatch &&
+    currentMatch.deviceId !== "" &&
+    currentMatch.deviceId !== "default" &&
+    currentMatch.hasLabel
+  ) {
+    return currentMatch;
+  }
+
+  // Match saved DeviceProfile name (ignoring generic placeholders and built-in/default aliases
+  // when an external USB audio interface is connected)
+  const savedName = options?.savedProfileName?.trim() ?? "";
+  const isGenericProfileName =
+    !savedName ||
+    savedName === "USB Audio Interface (Dry DI)" ||
+    /^Audio Input \d+$/i.test(savedName) ||
+    /^Default\s*-/i.test(savedName);
+  if (!isGenericProfileName) {
+    const needle = savedName.toLowerCase();
+    const exactOrSub = devices.find(
+      (d) =>
+        d.hasLabel &&
+        d.deviceId !== "default" &&
+        (d.label.toLowerCase().includes(needle) ||
+          needle.includes(d.label.toLowerCase())),
+    );
+    if (exactOrSub) return exactOrSub;
+  }
+
+  // Prefer external USB audio interfaces (e.g. Focusrite Scarlett Solo) over built-in mics
+  if (preferExternal || !currentMatch || currentId === "" || currentId === "default") {
+    const dedicatedExternal = devices.find(
+      (d) =>
+        d.isExternalInterface &&
+        d.deviceId !== "" &&
+        d.deviceId !== "default" &&
+        d.deviceId !== "communications",
+    );
+    if (dedicatedExternal) return dedicatedExternal;
+
+    const anyExternal = devices.find((d) => d.isExternalInterface);
+    if (anyExternal) return anyExternal;
+  }
+
+  if (currentMatch) return currentMatch;
+  return devices[0] ?? null;
+}
+
+function formatGetUserMediaError(err: unknown): string {
+  const name = err instanceof DOMException ? err.name : err instanceof Error ? err.name : "";
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return "Microphone access was denied. Allow microphone permission for this site in your browser (and in macOS System Settings → Privacy & Security → Microphone), then click Scan Interfaces.";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "No audio input devices were detected by the browser. Check that your USB interface (e.g. Focusrite Scarlett Solo) is powered on and visible in macOS Audio MIDI Setup / System Sound settings.";
+  }
+  if (name === "NotReadableError" || name === "AbortError") {
+    return "Your audio interface could not be opened because another app or system driver is locking it. Close other DAWs/audio apps or reconnect the USB cable and click Scan Interfaces.";
+  }
+  if (name === "OverconstrainedError") {
+    return "The selected audio interface could not be opened with the requested constraints. Click Scan Interfaces to refresh available devices.";
+  }
+  return err instanceof Error
+    ? err.message
+    : "Could not access browser audio input devices.";
 }
 
 export interface DiMeterReading {
@@ -189,43 +304,167 @@ export class DryDiInputManager {
     }
   }
 
-  public async enumerateInputDevices(
+  public subscribeDeviceChange(listener: () => void): () => void {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices
+    ) {
+      return () => undefined;
+    }
+
+    const mediaDevices = navigator.mediaDevices;
+    if (typeof mediaDevices.addEventListener === "function") {
+      mediaDevices.addEventListener("devicechange", listener);
+      return () => {
+        mediaDevices.removeEventListener("devicechange", listener);
+      };
+    }
+
+    const prevHandler = mediaDevices.ondevicechange;
+    mediaDevices.ondevicechange = listener;
+    return () => {
+      if (mediaDevices.ondevicechange === listener) {
+        mediaDevices.ondevicechange = prevHandler ?? null;
+      }
+    };
+  }
+
+  private async queryMicrophonePermission(): Promise<AudioDevicePermissionState> {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.permissions ||
+      typeof navigator.permissions.query !== "function"
+    ) {
+      return "unknown";
+    }
+    try {
+      const status = await navigator.permissions.query({
+        name: "microphone" as PermissionName,
+      });
+      if (
+        status.state === "granted" ||
+        status.state === "prompt" ||
+        status.state === "denied"
+      ) {
+        return status.state;
+      }
+      return "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  private async readAudioInputDevices(): Promise<AudioInputDeviceOption[]> {
+    const rawDevices = await navigator.mediaDevices.enumerateDevices();
+    const seenIds = new Set<string>();
+    const result: AudioInputDeviceOption[] = [];
+
+    for (const d of rawDevices) {
+      if (d.kind !== "audioinput") continue;
+      if (d.deviceId && seenIds.has(d.deviceId)) continue;
+      if (d.deviceId) seenIds.add(d.deviceId);
+
+      const trimmedLabel = d.label.trim();
+      const hasLabel = trimmedLabel.length > 0;
+      result.push({
+        deviceId: d.deviceId,
+        label: hasLabel ? trimmedLabel : `Audio Input ${result.length + 1}`,
+        groupId: d.groupId,
+        hasLabel,
+        isExternalInterface: hasLabel
+          ? isExternalAudioInterfaceLabel(trimmedLabel)
+          : false,
+      });
+    }
+
+    return result;
+  }
+
+  public async scanInputDevices(
     requestPermission = false,
-  ): Promise<AudioInputDeviceOption[]> {
+  ): Promise<AudioDeviceScanResult> {
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.enumerateDevices !== "function"
     ) {
-      return [];
+      const insecure =
+        typeof window !== "undefined" && window.isSecureContext === false;
+      return {
+        devices: [],
+        permissionState: "unavailable",
+        labelsHidden: true,
+        error: insecure
+          ? "Audio interface detection requires a secure origin (https:// or http://localhost)."
+          : "Browser audio device enumeration (navigator.mediaDevices) is unavailable.",
+      };
     }
 
-    if (
-      requestPermission &&
-      typeof navigator.mediaDevices.getUserMedia === "function"
-    ) {
+    let permissionState = await this.queryMicrophonePermission();
+    let error: string | null = null;
+    let devices = await this.readAudioInputDevices();
+    let labelsHidden =
+      devices.length === 0 || devices.every((d) => !d.hasLabel || !d.deviceId);
+
+    // Request permission explicitly when asked, or re-open briefly if permission is already granted
+    // but Safari/WebKit hid device labels until an active MediaStream is opened.
+    const shouldProbeStream =
+      typeof navigator.mediaDevices.getUserMedia === "function" &&
+      (requestPermission || (permissionState === "granted" && labelsHidden));
+
+    if (shouldProbeStream) {
+      let tempStream: MediaStream | null = null;
       try {
-        const tempStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-          },
+        // Use minimal { audio: true } for the permission/enumeration probe so browsers never reject
+        // hardware-specific constraints on the default device before listing USB interfaces.
+        tempStream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
         });
-        for (const track of tempStream.getTracks()) track.stop();
-      } catch {
-        // Permission denied or no audio input hardware; still return whatever enumerateDevices exposes
+        permissionState = "granted";
+        // Enumerate WHILE tempStream is still open so macOS Safari/WebKit and Chromium expose
+        // every connected USB interface (e.g. Focusrite Scarlett Solo) with full device labels.
+        devices = await this.readAudioInputDevices();
+      } catch (err) {
+        const errName =
+          err instanceof DOMException
+            ? err.name
+            : err instanceof Error
+              ? err.name
+              : "";
+        if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+          permissionState = "denied";
+        }
+        if (requestPermission) {
+          error = formatGetUserMediaError(err);
+        }
+        devices = await this.readAudioInputDevices();
+      } finally {
+        if (tempStream) {
+          for (const track of tempStream.getTracks()) track.stop();
+        }
       }
+      labelsHidden =
+        devices.length === 0 || devices.every((d) => !d.hasLabel || !d.deviceId);
     }
 
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    return devices
-      .filter((d) => d.kind === "audioinput")
-      .map((d, index) => ({
-        deviceId: d.deviceId,
-        label: d.label || `Audio Input ${index + 1}`,
-        groupId: d.groupId,
-      }));
+    if (!labelsHidden && permissionState === "unknown") {
+      permissionState = "granted";
+    }
+
+    return {
+      devices,
+      permissionState,
+      labelsHidden,
+      error,
+    };
+  }
+
+  public async enumerateInputDevices(
+    requestPermission = false,
+  ): Promise<AudioInputDeviceOption[]> {
+    const result = await this.scanInputDevices(requestPermission);
+    return result.devices;
   }
 
   public async armInput(options: {
@@ -265,26 +504,59 @@ export class DryDiInputManager {
       this.latencyCompensationMs = Math.max(0, options.latencyCompensationMs);
     }
 
-    const constraints: MediaTrackConstraints = {
+    const baseConstraints: MediaTrackConstraints = {
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
       channelCount: { ideal: Math.max(2, channel + 1) },
     };
-    if (options.deviceId && options.deviceId !== "default") {
-      constraints.deviceId = { ideal: options.deviceId };
-    }
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: constraints,
-      video: false,
-    });
+    let stream: MediaStream;
+    if (options.deviceId && options.deviceId !== "default") {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            ...baseConstraints,
+            deviceId: { exact: options.deviceId },
+          },
+          video: false,
+        });
+      } catch (err) {
+        const errName =
+          err instanceof DOMException
+            ? err.name
+            : err instanceof Error
+              ? err.name
+              : "";
+        if (errName === "OverconstrainedError" || errName === "NotFoundError") {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              ...baseConstraints,
+              deviceId: { ideal: options.deviceId },
+            },
+            video: false,
+          });
+        } else {
+          throw new Error(formatGetUserMediaError(err));
+        }
+      }
+    } else {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: baseConstraints,
+          video: false,
+        });
+      } catch (err) {
+        throw new Error(formatGetUserMediaError(err));
+      }
+    }
     this.stream = stream;
 
     const source = ctx.createMediaStreamSource(stream);
+    const trackSettings = stream.getAudioTracks()[0]?.getSettings?.();
     const detectedChannels = Math.max(
       1,
-      Math.min(8, source.channelCount || 2),
+      Math.min(8, trackSettings?.channelCount || source.channelCount || 2),
     );
     const splitter = ctx.createChannelSplitter(Math.max(4, detectedChannels));
     const safeChannel = Math.min(channel, detectedChannels - 1);

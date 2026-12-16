@@ -274,6 +274,10 @@ export class GuitarHomeRepository {
           [songId],
         )
         .map((r) => LoopSchema.parse(r)),
+    list: (): Loop[] =>
+      this.db
+        .query<Row>("SELECT * FROM loops ORDER BY song_id ASC, start_time ASC")
+        .map((r) => LoopSchema.parse(r)),
     update: (input: Loop): Loop => {
       const v = LoopSchema.parse(input);
       this.db.run(
@@ -324,6 +328,16 @@ export class GuitarHomeRepository {
           "SELECT * FROM lessons WHERE song_id = ? ORDER BY created_at DESC",
           [songId],
         )
+        .map((row) =>
+          LessonSchema.parse({
+            ...row,
+            sections_json: parseJson(row.sections_json),
+            cues_json: parseJson(row.cues_json),
+          }),
+        ),
+    list: (): Lesson[] =>
+      this.db
+        .query<Row>("SELECT * FROM lessons ORDER BY created_at DESC")
         .map((row) =>
           LessonSchema.parse({
             ...row,
@@ -567,6 +581,16 @@ export class GuitarHomeRepository {
             favorite: Boolean(row.favorite),
           }),
         ),
+    list: (): Phrase[] =>
+      this.db
+        .query<Row>("SELECT * FROM phrases ORDER BY created_at DESC")
+        .map((row) =>
+          PhraseSchema.parse({
+            ...row,
+            notes_json: parseJson(row.notes_json),
+            favorite: Boolean(row.favorite),
+          }),
+        ),
     update: (input: Phrase): Phrase => {
       const v = PhraseSchema.parse(input);
       this.db.run(
@@ -722,6 +746,10 @@ export class GuitarHomeRepository {
           [targetType, targetId],
         )
         .map((r) => AttemptSchema.parse(r)),
+    list: (): Attempt[] =>
+      this.db
+        .query<Row>("SELECT * FROM attempts ORDER BY created_at DESC")
+        .map((r) => AttemptSchema.parse(r)),
     update: (input: Attempt): Attempt => {
       const v = AttemptSchema.parse(input);
       this.db.run(
@@ -827,6 +855,10 @@ export class GuitarHomeRepository {
       );
       return row ? AttemptScoreSchema.parse(row) : null;
     },
+    list: (): AttemptScore[] =>
+      this.db
+        .query<Row>("SELECT * FROM attempt_scores")
+        .map((r) => AttemptScoreSchema.parse(r)),
     update: (input: AttemptScore): AttemptScore => {
       const v = AttemptScoreSchema.parse(input);
       this.db.run(
@@ -913,6 +945,20 @@ export class GuitarHomeRepository {
       ]);
       return row ? ReviewItemSchema.parse(row) : null;
     },
+    getByTarget: (
+      targetType: ReviewItem["target_type"],
+      targetId: string,
+    ): ReviewItem | null => {
+      const row = this.db.get<Row>(
+        "SELECT * FROM review_items WHERE target_type = ? AND target_id = ? LIMIT 1",
+        [targetType, targetId],
+      );
+      return row ? ReviewItemSchema.parse(row) : null;
+    },
+    list: (): ReviewItem[] =>
+      this.db
+        .query<Row>("SELECT * FROM review_items ORDER BY due_at ASC")
+        .map((r) => ReviewItemSchema.parse(r)),
     listDue: (asOfIso: string): ReviewItem[] =>
       this.db
         .query<Row>(

@@ -47,6 +47,7 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
+  overflow: hidden;
   background-color: var(--studio-bg);
   color: var(--studio-ink);
   font-family: var(--font-sans);
@@ -198,6 +199,37 @@ progress.studio-progress::-moz-progress-bar {
 
 [popover].studio-popover::backdrop {
   background-color: oklch(0 0 0 / 0.55);
+}
+
+/* Native modal dialog styling per Modern Web Guidance */
+dialog.studio-dialog {
+  margin: auto;
+  padding: 0;
+  max-inline-size: min(46rem, calc(100vw - 2rem));
+  max-block-size: min(85dvh, 48rem);
+  inline-size: 100%;
+  border: 1px solid var(--studio-border-strong);
+  border-radius: 0.875rem;
+  background-color: var(--studio-rail);
+  color: var(--studio-ink);
+  box-shadow: 0 24px 64px oklch(0 0 0 / 0.65);
+}
+
+dialog.studio-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.studio-dialog::backdrop {
+  background-color: oklch(0 0 0 / 0.68);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Responsive accessible table wrapper */
+.studio-table-region {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
 }
 
 /* Accessible tablist selected indicator (non-color underline via border pseudo-element) */

@@ -141,11 +141,31 @@ export function TechniqueDrillsStudio() {
   const lastOnsetPulseAt = useTransportStore((s) => s.lastOnsetPulseAt);
 
   const setBpm = useTransportStore((s) => s.setBpm);
+  const setSpeed = useTransportStore((s) => s.setSpeed);
   const setSubdivision = useTransportStore((s) => s.setSubdivision);
   const setGapClickEnabled = useTransportStore((s) => s.setGapClickEnabled);
   const setGapPlayBars = useTransportStore((s) => s.setGapPlayBars);
   const setGapMuteBars = useTransportStore((s) => s.setGapMuteBars);
   const setMetronomeEnabled = useTransportStore((s) => s.setMetronomeEnabled);
+
+  // Hydrate optional deep-link query params (?tab=bend|vibrato|legato|timing&speed=80)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const tabParam = params.get("tab");
+    if (
+      tabParam === "bend" ||
+      tabParam === "vibrato" ||
+      tabParam === "legato" ||
+      tabParam === "timing"
+    ) {
+      setActiveTab(tabParam);
+    }
+    const speedParam = Number(params.get("speed"));
+    if (Number.isFinite(speedParam) && speedParam >= 25 && speedParam <= 100) {
+      setSpeed(Math.round(speedParam));
+    }
+  }, [setSpeed]);
 
   // Configurable scoring thresholds (LOV-271 agent note: tunable by Garrett)
   const [scoringConfig, setScoringConfig] = useState<ScoringConfig>(() =>

@@ -204,7 +204,7 @@ export function StudioNavRail() {
 
       {/* Desktop persistent left navigation rail */}
       <aside
-        className="hidden lg:flex lg:w-[236px] lg:shrink-0 lg:flex-col lg:justify-between"
+        className="hidden lg:flex lg:w-[236px] lg:shrink-0 lg:flex-col lg:justify-between lg:overflow-y-auto"
         style={{
           backgroundColor: "var(--studio-rail)",
           borderRight: "1px solid var(--studio-border)",

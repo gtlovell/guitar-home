@@ -94,14 +94,14 @@ export function StudioShell({ children }: { children: ReactNode }) {
 
   return (
     <div
-      className="flex h-dvh flex-col overflow-hidden"
+      className="fixed inset-0 flex h-dvh flex-col overflow-hidden"
       style={{ backgroundColor: "var(--studio-bg)", color: "var(--studio-ink)" }}
     >
       <KeyboardShortcutsListener />
 
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
         <StudioNavRail />
-        <main className="min-w-0 flex-1 overflow-y-auto px-5 py-6 lg:px-8 lg:py-7">
+        <main className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6 lg:px-8 lg:py-7">
           <div className="mx-auto max-w-[1200px]">{children}</div>
         </main>
       </div>

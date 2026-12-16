@@ -18,3 +18,5 @@ export * from "./transcription";
 export * from "./scoring";
 export * from "./theory";
 export * from "./improv";
+export * from "./analytics";
+export * from "./review";

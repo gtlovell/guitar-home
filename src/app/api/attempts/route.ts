@@ -10,14 +10,18 @@ import {
   SkillSnapshotSchema,
   TargetTypeSchema,
   buildSkillSnapshots,
+  scheduleReviewItem,
+  toUtcDateKey,
   type Attempt,
   type AttemptScore,
   type Drill,
   type NoteResult,
+  type ReviewItem,
   type SkillSnapshot,
 } from "@/core";
 import { getServerStorage } from "@/server/storage/sqlite-adapter";
 import { getServerAssetStore } from "@/server/storage/assets";
+import { upsertReviewItemForScore } from "@/server/storage/progress-data";
 
 export const dynamic = "force-dynamic";
 
@@ -46,6 +50,7 @@ const JsonAttemptPayloadSchema = z.object({
     .optional(),
   session_notes: z.string().nullable().optional(),
   plan_json: z.record(z.string(), z.unknown()).optional(),
+  created_at: z.string().min(1).optional(),
 });
 
 function ensurePracticeSession(
@@ -54,18 +59,22 @@ function ensurePracticeSession(
   source: string,
   planExtra?: Record<string, unknown>,
   notes?: string | null,
+  referenceIso: string = new Date().toISOString(),
 ): string {
   if (requestedSessionId && repository.practiceSessions.getById(requestedSessionId)) {
     return requestedSessionId;
   }
+  const targetDate = toUtcDateKey(referenceIso);
   const existingSessions = repository.practiceSessions.list();
-  const openSession = existingSessions.find((s) => s.ended_at === null);
-  if (openSession) {
-    return openSession.id;
+  const openTodaySession = existingSessions.find(
+    (s) => s.ended_at === null && toUtcDateKey(s.started_at) === targetDate,
+  );
+  if (openTodaySession) {
+    return openTodaySession.id;
   }
   const createdSession = repository.practiceSessions.create({
     id: `session-${crypto.randomUUID()}`,
-    started_at: new Date().toISOString(),
+    started_at: referenceIso,
     ended_at: null,
     plan_json: { source, ...(planExtra ?? {}) },
     notes: notes ?? null,
@@ -194,8 +203,8 @@ export async function POST(request: Request) {
 
       const payload = parsed.data;
       const attemptId = payload.id ?? `attempt-${crypto.randomUUID()}`;
-      const nowIso = new Date().toISOString();
-      const todayDate = nowIso.slice(0, 10);
+      const nowIso = payload.created_at ?? new Date().toISOString();
+      const todayDate = toUtcDateKey(nowIso);
 
       const persisted = adapter.transaction(() => {
         const sessionId = ensurePracticeSession(
@@ -204,6 +213,7 @@ export async function POST(request: Request) {
           payload.target_type === "drill" ? "m6-technique-drills" : "m6-scored-take",
           payload.plan_json,
           payload.session_notes,
+          nowIso,
         );
 
         let persistedDrill: Drill | null = null;
@@ -249,6 +259,7 @@ export async function POST(request: Request) {
         }
 
         let createdScore: AttemptScore | null = null;
+        let updatedReviewItem: ReviewItem | null = null;
         const createdSnapshots: SkillSnapshot[] = [];
 
         if (payload.score) {
@@ -271,6 +282,14 @@ export async function POST(request: Request) {
             );
             createdSnapshots.push(snap);
           }
+
+          updatedReviewItem = upsertReviewItemForScore(repository, {
+            targetType: payload.target_type,
+            targetId: payload.target_id,
+            overallScore: createdScore.overall,
+            reviewedAtIso: nowIso,
+            scheduleFn: scheduleReviewItem,
+          });
         }
 
         return {
@@ -279,6 +298,7 @@ export async function POST(request: Request) {
           score: createdScore,
           noteResults: createdNoteResults,
           skillSnapshots: createdSnapshots,
+          reviewItem: updatedReviewItem,
         };
       });
 
@@ -291,6 +311,7 @@ export async function POST(request: Request) {
             drill: persisted.drill,
           },
           skillSnapshots: persisted.skillSnapshots,
+          reviewItem: persisted.reviewItem,
         },
         { status: 201 },
       );
@@ -413,6 +434,7 @@ export async function POST(request: Request) {
         }
 
         let createdScore: AttemptScore | null = null;
+        let updatedReviewItem: ReviewItem | null = null;
         if (typeof rawScoreJson === "string" && rawScoreJson.trim()) {
           createdScore = repository.attemptScores.create(
             AttemptScoreSchema.parse({
@@ -430,6 +452,13 @@ export async function POST(request: Request) {
               }),
             );
           }
+          updatedReviewItem = upsertReviewItemForScore(repository, {
+            targetType: targetTypeParsed.data,
+            targetId,
+            overallScore: createdScore.overall,
+            reviewedAtIso: nowIso,
+            scheduleFn: scheduleReviewItem,
+          });
         }
 
         return {
@@ -437,6 +466,7 @@ export async function POST(request: Request) {
           score: createdScore,
           noteResults: createdNoteResults,
           drill: persistedDrill,
+          reviewItem: updatedReviewItem,
         };
       });
 
@@ -458,6 +488,7 @@ export async function POST(request: Request) {
                 ? Math.round(sampleRate)
                 : 48000,
           },
+          reviewItem: persisted.reviewItem,
         },
         { status: 201 },
       );

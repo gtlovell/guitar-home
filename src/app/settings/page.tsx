@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -27,7 +27,9 @@ import {
   type BrowserAudioDiagnostics,
 } from "@/lib/audio/audio-context";
 import {
+  choosePreferredAudioInputDevice,
   getDryDiInputManager,
+  type AudioDevicePermissionState,
   type AudioInputDeviceOption,
   type CalibrationWizardResult,
   type DiMeterReading,
@@ -80,9 +82,17 @@ export default function AudioAndSettingsPage() {
   // Dry DI input device enumeration & live capture controls
   const [inputDevices, setInputDevices] = useState<AudioInputDeviceOption[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("default");
+  const [devicePermissionState, setDevicePermissionState] =
+    useState<AudioDevicePermissionState>("unknown");
+  const [deviceLabelsHidden, setDeviceLabelsHidden] = useState<boolean>(false);
+  const [isScanningDevices, setIsScanningDevices] = useState<boolean>(false);
   const [profileDeviceName, setProfileDeviceName] = useState<string>(
     "USB Audio Interface (Dry DI)",
   );
+  const selectedDeviceIdRef = useRef<string>(selectedDeviceId);
+  const profileDeviceNameRef = useRef<string>(profileDeviceName);
+  selectedDeviceIdRef.current = selectedDeviceId;
+  profileDeviceNameRef.current = profileDeviceName;
   const [selectedChannel, setSelectedChannel] = useState<number>(1); // 1..4 for UI
   const [inputGain, setInputGain] = useState<number>(1.0);
   const [directMonitor, setDirectMonitor] = useState<boolean>(false);
@@ -160,20 +170,62 @@ export default function AudioAndSettingsPage() {
   }, [setActiveDeviceProfile]);
 
   const scanDevices = useCallback(async (requestPermission: boolean) => {
-    setErrorMessage(null);
-    const di = getDryDiInputManager();
-    const list = await di.enumerateInputDevices(requestPermission);
-    setInputDevices(list);
-    const firstDevice = list[0];
-    if (firstDevice && selectedDeviceId === "default") {
-      setSelectedDeviceId(firstDevice.deviceId);
-      if (firstDevice.label) {
-        setProfileDeviceName((prev) =>
-          prev === "USB Audio Interface (Dry DI)" ? firstDevice.label : prev,
-        );
-      }
+    if (requestPermission) {
+      setErrorMessage(null);
     }
-  }, [selectedDeviceId]);
+    setIsScanningDevices(true);
+    try {
+      const di = getDryDiInputManager();
+      const result = await di.scanInputDevices(requestPermission);
+      setInputDevices(result.devices);
+      setDevicePermissionState(result.permissionState);
+      setDeviceLabelsHidden(result.labelsHidden);
+
+      if (result.error && requestPermission) {
+        setErrorMessage(result.error);
+      }
+
+      const preferred = choosePreferredAudioInputDevice(result.devices, {
+        currentDeviceId: selectedDeviceIdRef.current,
+        savedProfileName: profileDeviceNameRef.current,
+        preferExternalOnFreshScan: requestPermission || !result.labelsHidden,
+      });
+
+      if (preferred) {
+        const nextId = preferred.deviceId || "default";
+        setSelectedDeviceId(nextId);
+        selectedDeviceIdRef.current = nextId;
+
+        if (preferred.hasLabel) {
+          setProfileDeviceName((prev) =>
+            prev === "USB Audio Interface (Dry DI)" ||
+            /^Audio Input \d+$/i.test(prev) ||
+            /^Default\s*-/i.test(prev)
+              ? preferred.label
+              : prev,
+          );
+        }
+      } else {
+        setSelectedDeviceId("default");
+        selectedDeviceIdRef.current = "default";
+      }
+
+      if (requestPermission && !result.error) {
+        const labeledCount = result.devices.filter((d) => d.hasLabel).length;
+        if (labeledCount > 0 && preferred?.hasLabel) {
+          setStatusMessage(
+            `Detected ${labeledCount} audio input${labeledCount === 1 ? "" : "s"} — selected "${preferred.label}".`,
+          );
+        } else if (result.labelsHidden) {
+          setStatusMessage(
+            "Microphone permission is required before the browser exposes connected USB audio interfaces.",
+          );
+        }
+      }
+    } finally {
+      setIsScanningDevices(false);
+    }
+  }, []);
 
   useEffect(() => {
     setOpfsSupported(isOpfsAvailable());
@@ -193,9 +245,15 @@ export default function AudioAndSettingsPage() {
       if (reading.clipping) setClipLatched(true);
     });
 
+    // Automatically re-scan when a USB interface (e.g. Focusrite Scarlett Solo) is plugged in or woken up
+    const unsubDeviceChange = di.subscribeDeviceChange(() => {
+      void scanDevices(false);
+    });
+
     let cancelled = false;
-    void fetchProfiles();
-    void scanDevices(false);
+    void fetchProfiles().then(() => {
+      if (!cancelled) void scanDevices(false);
+    });
 
     fetch("/api/health", { cache: "no-store" })
       .then((res) => (res.ok ? (res.json() as Promise<HealthResponse>) : null))
@@ -211,6 +269,7 @@ export default function AudioAndSettingsPage() {
     return () => {
       cancelled = true;
       unsubMeter();
+      unsubDeviceChange();
     };
   }, [fetchProfiles, scanDevices, setMlWorkerState]);
 
@@ -528,17 +587,21 @@ export default function AudioAndSettingsPage() {
             </div>
             <button
               type="button"
+              disabled={isScanningDevices}
               onClick={() => void scanDevices(true)}
               data-testid="scan-audio-devices"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs disabled:opacity-50"
               style={{
                 backgroundColor: "var(--studio-rail)",
                 border: "1px solid var(--studio-border)",
                 color: "var(--studio-ink-secondary)",
               }}
             >
-              <RefreshCw aria-hidden="true" className="h-3 w-3" />
-              <span>Scan Interfaces</span>
+              <RefreshCw
+                aria-hidden="true"
+                className={`h-3 w-3 ${isScanningDevices ? "animate-spin" : ""}`}
+              />
+              <span>{isScanningDevices ? "Scanning..." : "Scan Interfaces"}</span>
             </button>
           </div>
 
@@ -558,8 +621,10 @@ export default function AudioAndSettingsPage() {
                 onChange={(e) => {
                   const id = e.target.value;
                   setSelectedDeviceId(id);
-                  const found = inputDevices.find((d) => d.deviceId === id);
-                  if (found?.label) setProfileDeviceName(found.label);
+                  const found = inputDevices.find(
+                    (d) => (d.deviceId || "default") === id,
+                  );
+                  if (found?.hasLabel) setProfileDeviceName(found.label);
                 }}
                 className="h-9 rounded-md px-2.5 text-xs"
                 style={{
@@ -571,11 +636,17 @@ export default function AudioAndSettingsPage() {
                 {inputDevices.length === 0 ? (
                   <option value="default">Default System Audio Input</option>
                 ) : (
-                  inputDevices.map((dev) => (
-                    <option key={dev.deviceId} value={dev.deviceId}>
-                      {dev.label}
-                    </option>
-                  ))
+                  inputDevices.map((dev, index) => {
+                    const optValue = dev.deviceId || "default";
+                    const optLabel = dev.hasLabel
+                      ? dev.label
+                      : "Default Input (Click Detect)";
+                    return (
+                      <option key={`${optValue}-${index}`} value={optValue}>
+                        {optLabel}
+                      </option>
+                    );
+                  })
                 )}
               </select>
             </div>
@@ -601,12 +672,45 @@ export default function AudioAndSettingsPage() {
                 }}
               >
                 <option value={1}>Channel 1 (Mono DI)</option>
-                <option value={2}>Channel 2 (Mono DI)</option>
+                <option value={2}>Channel 2 (Mono DI / Scarlett Solo Inst)</option>
                 <option value={3}>Channel 3 (Mono DI)</option>
                 <option value={4}>Channel 4 (Mono DI)</option>
               </select>
             </div>
           </div>
+
+          {deviceLabelsHidden ? (
+            <div
+              data-testid="di-permission-prompt"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg px-3 py-2.5 text-xs"
+              style={{
+                backgroundColor: "var(--studio-well)",
+                border: "1px solid var(--studio-border-strong)",
+                color: "var(--studio-ink-secondary)",
+              }}
+            >
+              <p className="m-0 min-w-0 flex-1 leading-relaxed">
+                {devicePermissionState === "denied"
+                  ? "Microphone permission is blocked. Enable Microphone access for this site in your browser and macOS Privacy & Security settings to list USB interfaces like Focusrite Scarlett Solo."
+                  : "USB audio interfaces (such as Focusrite Scarlett Solo) stay hidden by browser privacy until microphone access is granted."}
+              </p>
+              <button
+                type="button"
+                disabled={isScanningDevices}
+                onClick={() => void scanDevices(true)}
+                data-testid="allow-mic-scan-btn"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--studio-accent-soft)",
+                  border: "1px solid var(--studio-accent)",
+                  color: "var(--studio-accent)",
+                }}
+              >
+                <Mic aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>Detect USB Interfaces</span>
+              </button>
+            </div>
+          ) : null}
 
           {/* Arm button + Direct Monitoring toggle */}
           <div className="flex flex-wrap items-center gap-2.5">

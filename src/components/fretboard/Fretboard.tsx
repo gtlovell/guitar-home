@@ -100,50 +100,122 @@ export interface FretboardProps {
 const SINGLE_INLAY_FRETS = new Set([3, 5, 7, 9, 15, 17, 19, 21]);
 const DOUBLE_INLAY_FRETS = new Set([12, 24]);
 
+interface HeatmapRoleStyle {
+  fill: string;
+  stroke: string;
+  text: string;
+}
+
 const HEATMAP_PALETTE: Record<
   FretboardHeatmapCell["role"],
-  { fill: string; stroke: string; text: string }
+  { hot: HeatmapRoleStyle; dim: HeatmapRoleStyle }
 > = {
   root: {
-    fill: "var(--studio-success)",
-    stroke: "var(--studio-success)",
-    text: "oklch(0.11 0 0)",
+    hot: {
+      fill: "var(--studio-success)",
+      stroke: "oklch(0.90 0.12 150)",
+      text: "oklch(0.10 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.24 0.065 150)",
+      stroke: "oklch(0.68 0.15 150)",
+      text: "oklch(0.94 0.07 150)",
+    },
   },
   chord_tone: {
-    fill: "var(--studio-accent)",
-    stroke: "var(--studio-accent)",
-    text: "oklch(0.11 0 0)",
+    hot: {
+      fill: "var(--studio-accent)",
+      stroke: "oklch(0.88 0.10 196)",
+      text: "oklch(0.10 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.23 0.055 196)",
+      stroke: "oklch(0.66 0.13 196)",
+      text: "oklch(0.93 0.07 196)",
+    },
   },
   tension: {
-    fill: "var(--studio-primary)",
-    stroke: "var(--studio-primary)",
-    text: "var(--studio-primary-fg)",
+    hot: {
+      fill: "var(--studio-primary)",
+      stroke: "oklch(0.82 0.15 48)",
+      text: "oklch(0.99 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.25 0.07 45)",
+      stroke: "oklch(0.68 0.16 46)",
+      text: "oklch(0.95 0.07 50)",
+    },
   },
   pentatonic: {
-    fill: "oklch(0.32 0.04 235)",
-    stroke: "oklch(0.58 0.08 235)",
-    text: "oklch(0.92 0.02 235)",
+    hot: {
+      fill: "oklch(0.38 0.07 235)",
+      stroke: "oklch(0.68 0.10 235)",
+      text: "oklch(0.96 0.02 235)",
+    },
+    dim: {
+      fill: "oklch(0.22 0.038 235)",
+      stroke: "oklch(0.52 0.07 235)",
+      text: "oklch(0.90 0.03 235)",
+    },
   },
   blue_note: {
-    fill: "oklch(0.56 0.16 295)",
-    stroke: "oklch(0.75 0.16 295)",
-    text: "oklch(0.98 0 0)",
+    hot: {
+      fill: "oklch(0.56 0.18 295)",
+      stroke: "oklch(0.82 0.15 295)",
+      text: "oklch(0.99 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.24 0.075 295)",
+      stroke: "oklch(0.66 0.16 295)",
+      text: "oklch(0.94 0.07 295)",
+    },
   },
   bend_target: {
-    fill: "var(--studio-warning)",
-    stroke: "oklch(0.92 0.12 85)",
-    text: "oklch(0.12 0 0)",
+    hot: {
+      fill: "var(--studio-warning)",
+      stroke: "oklch(0.94 0.12 85)",
+      text: "oklch(0.10 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.26 0.065 78)",
+      stroke: "oklch(0.74 0.15 78)",
+      text: "oklch(0.95 0.08 82)",
+    },
   },
   scale: {
-    fill: "var(--studio-surface-hover)",
-    stroke: "var(--studio-border-strong)",
-    text: "var(--studio-ink-secondary)",
+    hot: {
+      fill: "oklch(0.32 0.01 255)",
+      stroke: "oklch(0.60 0.015 255)",
+      text: "oklch(0.95 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.22 0.008 255)",
+      stroke: "oklch(0.48 0.012 255)",
+      text: "oklch(0.88 0 0)",
+    },
   },
   avoid: {
-    fill: "var(--studio-danger)",
-    stroke: "var(--studio-danger)",
-    text: "oklch(0.98 0 0)",
+    hot: {
+      fill: "var(--studio-danger)",
+      stroke: "oklch(0.84 0.16 25)",
+      text: "oklch(0.99 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.24 0.07 25)",
+      stroke: "oklch(0.62 0.18 25)",
+      text: "oklch(0.93 0.08 25)",
+    },
   },
+};
+
+const ERROR_STATUS_PRIORITY: Record<FretboardNoteErrorMarker["status"], number> = {
+  missed: 6,
+  sharp: 5,
+  flat: 5,
+  early: 4,
+  late: 4,
+  low_confidence: 3,
+  hit: 1,
 };
 
 function formatPickIndicator(rightFinger?: RightFinger): string | null {
@@ -232,11 +304,11 @@ export function Fretboard({
   const stringCount = tuning.length;
 
   const width = 1120;
-  const height = compact ? 196 : 222;
-  const leftPad = 48;
+  const height = compact ? 212 : 246;
+  const leftPad = 56;
   const rightPad = 20;
-  const topPad = 32;
-  const bottomPad = 30;
+  const topPad = 36;
+  const bottomPad = 34;
   const boardW = width - leftPad - rightPad;
   const boardH = height - topPad - bottomPad;
   const stringGap = boardH / Math.max(1, stringCount - 1);
@@ -258,7 +330,10 @@ export function Fretboard({
 
   const fretCenterX = (fret: number): number => {
     if (fret <= 0) {
-      return Number((leftPad - 15).toFixed(2));
+      return Number((leftPad - 18).toFixed(2));
+    }
+    if (fret === safeStart && safeStart > 0) {
+      return Number((leftPad - 16).toFixed(2));
     }
     const prevX = fretWireX(Math.max(safeStart, fret - 1));
     const curX = fretWireX(fret);
@@ -298,6 +373,73 @@ export function Fretboard({
     }
     return list;
   }, [safeStart, safeEnd]);
+
+  // Deduplicate active notes per (string, fret) so stacked notes never cover each other
+  const visibleActiveNotes = useMemo(() => {
+    const byPos = new Map<string, FretboardNoteMarker>();
+    for (const note of activeNotes) {
+      if (note.fret < safeStart || note.fret > safeEnd) continue;
+      const key = `${note.string}-${note.fret}`;
+      const existing = byPos.get(key);
+      if (!existing || note.id === selectedNoteId) {
+        byPos.set(key, note);
+      }
+    }
+    return Array.from(byPos.values());
+  }, [activeNotes, safeStart, safeEnd, selectedNoteId]);
+
+  const activePosSet = useMemo(
+    () => new Set(visibleActiveNotes.map((n) => `${n.string}-${n.fret}`)),
+    [visibleActiveNotes],
+  );
+
+  // Deduplicate upcoming notes per (string, fret) and suppress ones already occupied by active notes
+  const visibleUpcomingNotes = useMemo(() => {
+    const byPos = new Map<string, FretboardNoteMarker>();
+    for (const note of upcomingNotes) {
+      if (note.fret < safeStart || note.fret > safeEnd) continue;
+      const key = `${note.string}-${note.fret}`;
+      if (activePosSet.has(key)) continue;
+      const existing = byPos.get(key);
+      if (!existing || note.id === selectedNoteId) {
+        byPos.set(key, note);
+      }
+    }
+    return Array.from(byPos.values());
+  }, [upcomingNotes, safeStart, safeEnd, activePosSet, selectedNoteId]);
+
+  // Deduplicate visible heatmap cells and index by position so upcoming/active overlays coordinate cleanly
+  const { visibleHeatmapCells, heatmapPosMap } = useMemo(() => {
+    const byPos = new Map<string, FretboardHeatmapCell>();
+    for (const cell of heatmapLayer) {
+      if (cell.fret < safeStart || cell.fret > safeEnd) continue;
+      const key = `${cell.string}-${cell.fret}`;
+      if (!byPos.has(key)) {
+        byPos.set(key, cell);
+      }
+    }
+    return {
+      visibleHeatmapCells: Array.from(byPos.values()),
+      heatmapPosMap: byPos,
+    };
+  }, [heatmapLayer, safeStart, safeEnd]);
+
+  // Deduplicate post-take error markers per (string, fret), keeping highest-severity status
+  const visibleErrorOverlay = useMemo(() => {
+    const byPos = new Map<string, FretboardNoteErrorMarker>();
+    for (const err of noteErrorOverlay) {
+      if (err.fret < safeStart || err.fret > safeEnd) continue;
+      const key = `${err.string}-${err.fret}`;
+      const existing = byPos.get(key);
+      if (
+        !existing ||
+        ERROR_STATUS_PRIORITY[err.status] > ERROR_STATUS_PRIORITY[existing.status]
+      ) {
+        byPos.set(key, err);
+      }
+    }
+    return Array.from(byPos.values());
+  }, [noteErrorOverlay, safeStart, safeEnd]);
 
   const isInteractive = Boolean(onFretClick || onSelectNote);
 
@@ -521,8 +663,8 @@ export function Fretboard({
                   <circle
                     cx={cx}
                     cy={topPad + boardH / 2}
-                    r={3.8}
-                    fill="oklch(0.30 0.008 80)"
+                    r={4}
+                    fill="oklch(0.42 0.012 80)"
                   />
                 ) : null}
 
@@ -531,14 +673,14 @@ export function Fretboard({
                     <circle
                       cx={cx}
                       cy={topPad + stringGap * 1.5}
-                      r={3.8}
-                      fill="oklch(0.34 0.01 80)"
+                      r={4}
+                      fill="oklch(0.46 0.014 80)"
                     />
                     <circle
                       cx={cx}
                       cy={topPad + stringGap * Math.max(2.5, stringCount - 2.5)}
-                      r={3.8}
-                      fill="oklch(0.34 0.01 80)"
+                      r={4}
+                      fill="oklch(0.46 0.014 80)"
                     />
                   </>
                 ) : null}
@@ -605,13 +747,13 @@ export function Fretboard({
             return (
               <g key={`string-${strNum}`}>
                 <text
-                  x={16}
+                  x={14}
                   y={y + 3.5}
                   textAnchor="middle"
                   fontSize={11}
                   fontWeight={600}
                   fontFamily="var(--font-mono)"
-                  fill="oklch(0.72 0 0)"
+                  fill="oklch(0.76 0 0)"
                 >
                   {label}
                 </text>
@@ -711,73 +853,89 @@ export function Fretboard({
           })() : null}
 
           {/* LAYER 1: Declarative Heatmap Layer (M7 chord-tone heatmaps & scale overlays) */}
-          {heatmapLayer
-            .filter((cell) => cell.fret >= safeStart && cell.fret <= safeEnd)
-            .map((cell) => {
-              const cx = fretCenterX(cell.fret);
-              const cy = stringY(cell.string);
-              const palette = HEATMAP_PALETTE[cell.role];
-              const opacity = Math.max(0.22, Math.min(0.95, cell.intensity ?? 0.6));
-              const radius = cell.isHotZone ? 10.5 : 8.8;
-              return (
-                <g
-                  key={`heat-${cell.string}-${cell.fret}-${cell.role}`}
-                  data-testid={`fretboard-heatmap-${cell.string}-${cell.fret}`}
-                  data-heatmap-role={cell.role}
-                  pointerEvents="none"
-                >
-                  {cell.isHotZone && (cell.role === "root" || cell.role === "chord_tone" || cell.role === "bend_target") ? (
-                    <circle
-                      cx={cx}
-                      cy={cy}
-                      r={radius + 3.2}
-                      fill={palette.fill}
-                      fillOpacity={0.18}
-                    />
-                  ) : null}
+          {visibleHeatmapCells.map((cell) => {
+            const cx = fretCenterX(cell.fret);
+            const cy = stringY(cell.string);
+            const posKey = `${cell.string}-${cell.fret}`;
+            const isActiveCell = activePosSet.has(posKey);
+            const isEmphasized = !hotZoneRange || Boolean(cell.isHotZone);
+            const palette = isEmphasized
+              ? HEATMAP_PALETTE[cell.role].hot
+              : HEATMAP_PALETTE[cell.role].dim;
+            const radius = isEmphasized ? 10.5 : 9.0;
+            return (
+              <g
+                key={`heat-${cell.string}-${cell.fret}-${cell.role}`}
+                data-testid={`fretboard-heatmap-${cell.string}-${cell.fret}`}
+                data-heatmap-role={cell.role}
+                pointerEvents="none"
+              >
+                {!isActiveCell &&
+                cell.isHotZone &&
+                (cell.role === "root" ||
+                  cell.role === "chord_tone" ||
+                  cell.role === "bend_target") ? (
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={radius}
+                    r={radius + 3.0}
                     fill={palette.fill}
-                    fillOpacity={opacity}
-                    stroke={palette.stroke}
-                    strokeWidth={cell.isHotZone ? 1.5 : 1.0}
+                    fillOpacity={0.2}
                   />
-                  {cell.label ? (
-                    <text
-                      x={cx}
-                      y={cy + 3.2}
-                      textAnchor="middle"
-                      fontSize={cell.label.length > 2 ? 7.5 : 8.8}
-                      fontWeight={700}
-                      fontFamily="var(--font-mono)"
-                      fill={palette.text}
-                    >
-                      {cell.label}
-                    </text>
-                  ) : null}
-                </g>
-              );
-            })}
+                ) : null}
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={radius}
+                  fill={palette.fill}
+                  fillOpacity={1}
+                  stroke={palette.stroke}
+                  strokeWidth={isEmphasized ? 1.5 : 1.25}
+                />
+                {cell.label ? (
+                  <text
+                    x={cx}
+                    y={cy + 3.2}
+                    textAnchor="middle"
+                    fontSize={cell.label.length > 2 ? 7.5 : 8.8}
+                    fontWeight={700}
+                    fontFamily="var(--font-mono)"
+                    fill={palette.text}
+                  >
+                    {cell.label}
+                  </text>
+                ) : null}
+              </g>
+            );
+          })}
 
-          {/* LAYER 2: Upcoming Notes (Lookahead ghost markers) */}
-          {upcomingNotes
-            .filter((n) => n.fret >= safeStart && n.fret <= safeEnd)
-            .map((note) => {
-              const cx = fretCenterX(note.fret);
-              const cy = stringY(note.string);
-              const confKind = resolveConfidenceKind(note);
-              const isSelected = selectedNoteId === note.id;
-              const badgeText = showNoteNames
-                ? midiToNoteName(
-                    note.midiPitch ??
-                      stringFretToMidi(note.string, note.fret, tuning, capo),
-                  )
-                : note.leftFinger !== undefined
-                  ? String(note.leftFinger)
-                  : note.label ?? String(note.fret);
+          {/* LAYER 2: Upcoming Notes (Lookahead ghost markers — coordinates cleanly with heatmap cells) */}
+          {visibleUpcomingNotes.map((note) => {
+            const cx = fretCenterX(note.fret);
+            const cy = stringY(note.string);
+            const confKind = resolveConfidenceKind(note);
+            const isSelected = selectedNoteId === note.id;
+            const matchingHeatmap = heatmapPosMap.get(
+              `${note.string}-${note.fret}`,
+            );
+            const badgeText = showNoteNames
+              ? midiToNoteName(
+                  note.midiPitch ??
+                    stringFretToMidi(note.string, note.fret, tuning, capo),
+                )
+              : note.leftFinger !== undefined
+                ? String(note.leftFinger)
+                : note.label ?? String(note.fret);
 
+            const ringColor = isSelected
+              ? "var(--studio-ink)"
+              : confKind === "uncertain"
+                ? "var(--studio-warning)"
+                : "var(--studio-accent)";
+
+            if (matchingHeatmap) {
+              const baseRadius =
+                !hotZoneRange || matchingHeatmap.isHotZone ? 10.5 : 9.0;
               return (
                 <g
                   key={`up-${note.id}`}
@@ -785,290 +943,337 @@ export function Fretboard({
                   style={{ cursor: isInteractive ? "pointer" : "default" }}
                   onClick={() => onSelectNote?.(note.id)}
                 >
+                  {/* Crisp dashed outer ring preserves the heatmap dot & label underneath */}
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={10}
-                    fill="var(--studio-accent-soft)"
-                    fillOpacity={0.85}
-                    stroke={
-                      isSelected
-                        ? "var(--studio-ink)"
-                        : confKind === "uncertain"
-                          ? "var(--studio-warning)"
-                          : "var(--studio-accent)"
-                    }
-                    strokeWidth={isSelected ? 2.2 : 1.5}
-                    strokeDasharray="3 2"
-                  />
-                  <text
-                    x={cx}
-                    y={cy + 3.5}
-                    textAnchor="middle"
-                    fontSize={9.5}
-                    fontWeight={600}
-                    fontFamily="var(--font-mono)"
-                    fill="var(--studio-accent)"
-                  >
-                    {badgeText}
-                  </text>
-                  {confKind === "uncertain" ? (
-                    <text
-                      x={cx + 10}
-                      y={cy - 7}
-                      textAnchor="middle"
-                      fontSize={9}
-                      fontWeight={700}
-                      fontFamily="var(--font-mono)"
-                      fill="var(--studio-warning)"
-                    >
-                      ?
-                    </text>
-                  ) : null}
-                </g>
-              );
-            })}
-
-          {/* LAYER 3: Active Notes (Currently sounding / selected with L+R fingering & confidence) */}
-          {activeNotes
-            .filter((n) => n.fret >= safeStart && n.fret <= safeEnd)
-            .map((note) => {
-              const cx = fretCenterX(note.fret);
-              const cy = stringY(note.string);
-              const confKind = resolveConfidenceKind(note);
-              const pickGlyph = formatPickIndicator(note.rightFinger);
-              const techTag = formatTechniqueShort(
-                note.techniques,
-                note.bendSemitones,
-              );
-              const isSelected = selectedNoteId === note.id;
-              const fillColor =
-                confKind === "uncertain"
-                  ? "var(--studio-warning)"
-                  : note.techniques?.includes("bend")
-                    ? "var(--studio-primary)"
-                    : "var(--studio-primary)";
-              const strokeColor = isSelected
-                ? "var(--studio-ink)"
-                : confKind === "visible"
-                  ? "oklch(0.95 0 0)"
-                  : confKind === "uncertain"
-                    ? "var(--studio-danger)"
-                    : "oklch(0.14 0 0)";
-              const mainText = showNoteNames
-                ? midiToNoteName(
-                    note.midiPitch ??
-                      stringFretToMidi(note.string, note.fret, tuning, capo),
-                  )
-                : note.leftFinger !== undefined
-                  ? String(note.leftFinger)
-                  : note.label ?? String(note.fret);
-
-              return (
-                <g
-                  key={`active-${note.id}`}
-                  data-testid={`fretboard-active-${note.id}`}
-                  style={{ cursor: isInteractive ? "pointer" : "default" }}
-                  onClick={() => onSelectNote?.(note.id)}
-                >
-                  {/* Soft focus glow */}
-                  <circle
-                    cx={cx}
-                    cy={cy}
-                    r={15.5}
-                    fill={fillColor}
-                    opacity={0.22}
-                  />
-                  {/* Main note marker */}
-                  <circle
-                    cx={cx}
-                    cy={cy}
-                    r={11.5}
-                    fill={fillColor}
-                    stroke={strokeColor}
-                    strokeWidth={isSelected ? 2.4 : 1.75}
-                    strokeDasharray={
-                      confKind === "inferred"
-                        ? "4 2"
-                        : confKind === "uncertain"
-                          ? "2.5 2"
-                          : undefined
-                    }
-                  />
-                  {/* Left-hand finger (1-4, T) or fret/pitch label */}
-                  <text
-                    x={cx}
-                    y={cy + 3.8}
-                    textAnchor="middle"
-                    fontSize={10.5}
-                    fontWeight={700}
-                    fontFamily="var(--font-mono)"
-                    fill="oklch(0.08 0 0)"
-                  >
-                    {mainText}
-                  </text>
-
-                  {/* Right-hand pick direction badge (down/up/hybrid/pima) */}
-                  {pickGlyph ? (
-                    <g transform={`translate(${cx + 11}, ${cy - 10})`}>
-                      <rect
-                        x={-6.5}
-                        y={-6.5}
-                        width={13}
-                        height={13}
-                        rx={3}
-                        fill="var(--studio-rail)"
-                        stroke="var(--studio-accent)"
-                        strokeWidth={1}
-                      />
-                      <text
-                        x={0}
-                        y={3.5}
-                        textAnchor="middle"
-                        fontSize={8.5}
-                        fontWeight={700}
-                        fontFamily="var(--font-mono)"
-                        fill="var(--studio-accent)"
-                      >
-                        {pickGlyph}
-                      </text>
-                    </g>
-                  ) : null}
-
-                  {/* Technique pill (bend arrow, vibrato, HO/PO, slide, PM) */}
-                  {techTag ? (
-                    <g transform={`translate(${cx}, ${cy - 18})`}>
-                      <rect
-                        x={-13}
-                        y={-7}
-                        width={26}
-                        height={12}
-                        rx={3}
-                        fill="var(--studio-surface)"
-                        stroke="var(--studio-border-strong)"
-                        strokeWidth={0.9}
-                      />
-                      <text
-                        x={0}
-                        y={2}
-                        textAnchor="middle"
-                        fontSize={8}
-                        fontWeight={600}
-                        fontFamily="var(--font-mono)"
-                        fill="var(--studio-primary-text)"
-                      >
-                        {techTag}
-                      </text>
-                    </g>
-                  ) : null}
-
-                  {/* Confidence warning '?' indicator for uncertain notes */}
-                  {confKind === "uncertain" ? (
-                    <g transform={`translate(${cx - 12}, ${cy - 10})`}>
-                      <circle
-                        cx={0}
-                        cy={0}
-                        r={6}
-                        fill="var(--studio-danger)"
-                      />
-                      <text
-                        x={0}
-                        y={3}
-                        textAnchor="middle"
-                        fontSize={8.5}
-                        fontWeight={700}
-                        fontFamily="var(--font-mono)"
-                        fill="oklch(0.99 0 0)"
-                      >
-                        ?
-                      </text>
-                    </g>
-                  ) : null}
-                </g>
-              );
-            })}
-
-          {/* LAYER 4: Post-Take / Drill Note Error Overlay */}
-          {noteErrorOverlay
-            .filter((err) => err.fret >= safeStart && err.fret <= safeEnd)
-            .map((err, idx) => {
-              const cx = fretCenterX(err.fret);
-              const cy = stringY(err.string);
-              const color =
-                err.status === "hit"
-                  ? "var(--studio-success)"
-                  : err.status === "missed"
-                    ? "var(--studio-danger)"
-                    : err.status === "low_confidence"
-                      ? "var(--studio-ink-secondary)"
-                      : err.status === "early"
-                        ? "var(--studio-accent)"
-                        : "var(--studio-warning)";
-              const tag =
-                err.status === "missed"
-                  ? "×"
-                  : err.status === "low_confidence"
-                    ? "~?"
-                    : err.centsError !== null && err.centsError !== undefined
-                      ? `${err.centsError >= 0 ? "+" : ""}${Math.round(err.centsError)}¢`
-                      : err.timingOffsetMs !== null && err.timingOffsetMs !== undefined
-                        ? `${err.timingOffsetMs >= 0 ? "+" : ""}${Math.round(err.timingOffsetMs)}ms`
-                        : err.status === "hit"
-                          ? "✓"
-                          : "!";
-              const secondaryTag =
-                err.status !== "missed" &&
-                err.status !== "low_confidence" &&
-                err.centsError !== null &&
-                err.centsError !== undefined &&
-                err.timingOffsetMs !== null &&
-                err.timingOffsetMs !== undefined &&
-                Math.abs(err.timingOffsetMs) > 10
-                  ? `${err.timingOffsetMs >= 0 ? "+" : ""}${Math.round(err.timingOffsetMs)}ms`
-                  : null;
-              return (
-                <g
-                  key={`err-${err.string}-${err.fret}-${idx}`}
-                  data-testid={`fretboard-error-${err.string}-${err.fret}`}
-                  pointerEvents="none"
-                >
-                  <circle
-                    cx={cx}
-                    cy={cy}
-                    r={14.5}
+                    r={baseRadius + 3.2}
                     fill="none"
-                    stroke={color}
-                    strokeWidth={2}
-                    strokeDasharray={
-                      err.status === "low_confidence" ? "3 2" : undefined
-                    }
+                    stroke={ringColor}
+                    strokeWidth={isSelected ? 2.4 : 1.9}
+                    strokeDasharray="3.5 2"
                   />
-                  <g transform={`translate(${cx}, ${cy + 21})`}>
+                  {/* Compact corner badge for upcoming finger / label so neither dot covers the other */}
+                  <g transform={`translate(${cx + 10.5}, ${cy - 9.5})`}>
                     <rect
-                      x={secondaryTag ? -28 : -19}
-                      y={-7.5}
-                      width={secondaryTag ? 56 : 38}
-                      height={12}
-                      rx={3}
-                      fill="var(--studio-rail)"
-                      stroke={color}
-                      strokeWidth={0.9}
+                      x={badgeText.length > 1 ? -9 : -6.5}
+                      y={-6.5}
+                      width={badgeText.length > 1 ? 18 : 13}
+                      height={13}
+                      rx={3.5}
+                      fill="var(--studio-well)"
+                      stroke={ringColor}
+                      strokeWidth={1.1}
                     />
                     <text
                       x={0}
-                      y={1.8}
+                      y={3.2}
                       textAnchor="middle"
                       fontSize={8}
                       fontWeight={700}
                       fontFamily="var(--font-mono)"
-                      fill={color}
+                      fill={ringColor}
                     >
-                      {secondaryTag ? `${tag} ${secondaryTag}` : tag}
+                      {badgeText}
                     </text>
                   </g>
                 </g>
               );
-            })}
+            }
+
+            return (
+              <g
+                key={`up-${note.id}`}
+                data-testid={`fretboard-upcoming-${note.id}`}
+                style={{ cursor: isInteractive ? "pointer" : "default" }}
+                onClick={() => onSelectNote?.(note.id)}
+              >
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={10.2}
+                  fill="oklch(0.19 0.05 196)"
+                  fillOpacity={1}
+                  stroke={ringColor}
+                  strokeWidth={isSelected ? 2.2 : 1.6}
+                  strokeDasharray="3 2"
+                />
+                <text
+                  x={cx}
+                  y={cy + 3.5}
+                  textAnchor="middle"
+                  fontSize={9.5}
+                  fontWeight={700}
+                  fontFamily="var(--font-mono)"
+                  fill="oklch(0.92 0.08 196)"
+                >
+                  {badgeText}
+                </text>
+                {confKind === "uncertain" ? (
+                  <text
+                    x={cx + 10}
+                    y={cy - 7}
+                    textAnchor="middle"
+                    fontSize={9}
+                    fontWeight={700}
+                    fontFamily="var(--font-mono)"
+                    fill="var(--studio-warning)"
+                  >
+                    ?
+                  </text>
+                ) : null}
+              </g>
+            );
+          })}
+
+          {/* LAYER 3: Active Notes (Currently sounding / selected with L+R fingering & confidence) */}
+          {visibleActiveNotes.map((note) => {
+            const cx = fretCenterX(note.fret);
+            const cy = stringY(note.string);
+            const confKind = resolveConfidenceKind(note);
+            const pickGlyph = formatPickIndicator(note.rightFinger);
+            const techTag = formatTechniqueShort(
+              note.techniques,
+              note.bendSemitones,
+            );
+            const isSelected = selectedNoteId === note.id;
+            const fillColor =
+              confKind === "uncertain"
+                ? "var(--studio-warning)"
+                : "var(--studio-primary)";
+            const textColor =
+              confKind === "uncertain"
+                ? "oklch(0.10 0 0)"
+                : "oklch(0.99 0 0)";
+            const strokeColor = isSelected
+              ? "var(--studio-ink)"
+              : confKind === "visible"
+                ? "oklch(0.95 0 0)"
+                : confKind === "uncertain"
+                  ? "var(--studio-danger)"
+                  : "oklch(0.82 0.12 48)";
+            const mainText = showNoteNames
+              ? midiToNoteName(
+                  note.midiPitch ??
+                    stringFretToMidi(note.string, note.fret, tuning, capo),
+                )
+              : note.leftFinger !== undefined
+                ? String(note.leftFinger)
+                : note.label ?? String(note.fret);
+
+            return (
+              <g
+                key={`active-${note.id}`}
+                data-testid={`fretboard-active-${note.id}`}
+                style={{ cursor: isInteractive ? "pointer" : "default" }}
+                onClick={() => onSelectNote?.(note.id)}
+              >
+                {/* Soft focus glow */}
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={15.2}
+                  fill={fillColor}
+                  opacity={0.22}
+                />
+                {/* Opaque dark isolation collar so strings, inlays, or heatmap dots never bleed through */}
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={12.4}
+                  fill="var(--studio-well)"
+                />
+                {/* Main note marker */}
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={11.0}
+                  fill={fillColor}
+                  stroke={strokeColor}
+                  strokeWidth={isSelected ? 2.3 : 1.75}
+                  strokeDasharray={
+                    confKind === "inferred"
+                      ? "4 2"
+                      : confKind === "uncertain"
+                        ? "2.5 2"
+                        : undefined
+                  }
+                />
+                {/* Left-hand finger (1-4, T) or fret/pitch label */}
+                <text
+                  x={cx}
+                  y={cy + 3.6}
+                  textAnchor="middle"
+                  fontSize={mainText.length > 2 ? 8.5 : 10.2}
+                  fontWeight={700}
+                  fontFamily="var(--font-mono)"
+                  fill={textColor}
+                >
+                  {mainText}
+                </text>
+
+                {/* Right-hand pick direction badge (down/up/hybrid/pima) */}
+                {pickGlyph ? (
+                  <g transform={`translate(${cx + 11}, ${cy - 10})`}>
+                    <rect
+                      x={-6.5}
+                      y={-6.5}
+                      width={13}
+                      height={13}
+                      rx={3}
+                      fill="var(--studio-rail)"
+                      stroke="var(--studio-accent)"
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={0}
+                      y={3.5}
+                      textAnchor="middle"
+                      fontSize={8.5}
+                      fontWeight={700}
+                      fontFamily="var(--font-mono)"
+                      fill="var(--studio-accent)"
+                    >
+                      {pickGlyph}
+                    </text>
+                  </g>
+                ) : null}
+
+                {/* Technique pill (bend arrow, vibrato, HO/PO, slide, PM) */}
+                {techTag ? (
+                  <g transform={`translate(${cx}, ${Math.max(11, cy - 17)})`}>
+                    <rect
+                      x={-13}
+                      y={-7}
+                      width={26}
+                      height={12}
+                      rx={3}
+                      fill="var(--studio-surface)"
+                      stroke="var(--studio-border-strong)"
+                      strokeWidth={0.9}
+                    />
+                    <text
+                      x={0}
+                      y={2}
+                      textAnchor="middle"
+                      fontSize={8}
+                      fontWeight={600}
+                      fontFamily="var(--font-mono)"
+                      fill="var(--studio-primary-text)"
+                    >
+                      {techTag}
+                    </text>
+                  </g>
+                ) : null}
+
+                {/* Confidence warning '?' indicator for uncertain notes */}
+                {confKind === "uncertain" ? (
+                  <g transform={`translate(${cx - 12}, ${cy - 10})`}>
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={6}
+                      fill="var(--studio-danger)"
+                    />
+                    <text
+                      x={0}
+                      y={3}
+                      textAnchor="middle"
+                      fontSize={8.5}
+                      fontWeight={700}
+                      fontFamily="var(--font-mono)"
+                      fill="oklch(0.99 0 0)"
+                    >
+                      ?
+                    </text>
+                  </g>
+                ) : null}
+              </g>
+            );
+          })}
+
+          {/* LAYER 4: Post-Take / Drill Note Error Overlay (deduplicated per position) */}
+          {visibleErrorOverlay.map((err, idx) => {
+            const cx = fretCenterX(err.fret);
+            const cy = stringY(err.string);
+            const color =
+              err.status === "hit"
+                ? "var(--studio-success)"
+                : err.status === "missed"
+                  ? "var(--studio-danger)"
+                  : err.status === "low_confidence"
+                    ? "var(--studio-ink-secondary)"
+                    : err.status === "early"
+                      ? "var(--studio-accent)"
+                      : "var(--studio-warning)";
+            const tag =
+              err.status === "missed"
+                ? "×"
+                : err.status === "low_confidence"
+                  ? "~?"
+                  : err.centsError !== null && err.centsError !== undefined
+                    ? `${err.centsError >= 0 ? "+" : ""}${Math.round(err.centsError)}¢`
+                    : err.timingOffsetMs !== null &&
+                        err.timingOffsetMs !== undefined
+                      ? `${err.timingOffsetMs >= 0 ? "+" : ""}${Math.round(err.timingOffsetMs)}ms`
+                      : err.status === "hit"
+                        ? "✓"
+                        : "!";
+            const secondaryTag =
+              err.status !== "missed" &&
+              err.status !== "low_confidence" &&
+              err.centsError !== null &&
+              err.centsError !== undefined &&
+              err.timingOffsetMs !== null &&
+              err.timingOffsetMs !== undefined &&
+              Math.abs(err.timingOffsetMs) > 10
+                ? `${err.timingOffsetMs >= 0 ? "+" : ""}${Math.round(err.timingOffsetMs)}ms`
+                : null;
+            const pillY =
+              err.string === stringCount ? cy - 18 : Math.min(height - 24, cy + 19);
+            return (
+              <g
+                key={`err-${err.string}-${err.fret}-${idx}`}
+                data-testid={`fretboard-error-${err.string}-${err.fret}`}
+                pointerEvents="none"
+              >
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={14.5}
+                  fill="none"
+                  stroke={color}
+                  strokeWidth={2}
+                  strokeDasharray={
+                    err.status === "low_confidence" ? "3 2" : undefined
+                  }
+                />
+                <g transform={`translate(${cx}, ${pillY})`}>
+                  <rect
+                    x={secondaryTag ? -28 : -19}
+                    y={-7.5}
+                    width={secondaryTag ? 56 : 38}
+                    height={12}
+                    rx={3}
+                    fill="var(--studio-rail)"
+                    stroke={color}
+                    strokeWidth={0.9}
+                  />
+                  <text
+                    x={0}
+                    y={1.8}
+                    textAnchor="middle"
+                    fontSize={8}
+                    fontWeight={700}
+                    fontFamily="var(--font-mono)"
+                    fill={color}
+                  >
+                    {secondaryTag ? `${tag} ${secondaryTag}` : tag}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
 
           {/* LAYER 5: Real-Time Detected Dry-DI Live Pitch Overlay */}
           {livePitchPositions

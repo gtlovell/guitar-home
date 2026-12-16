@@ -138,4 +138,47 @@ test.describe("Guitar Home Studio Shell (M0)", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("keeps bottom transport bar pinned to viewport while scrolling long studio views", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    for (const route of ["/improv", "/drills", "/songs", "/settings"]) {
+      await page.goto(route);
+      await expect(page.getByTestId("transport-bar")).toBeVisible();
+
+      const before = await page.evaluate(() => {
+        const footer = document.querySelector('[data-testid="transport-bar"]');
+        const rect = footer?.getBoundingClientRect();
+        return {
+          innerHeight: window.innerHeight,
+          docScrollHeight: document.documentElement.scrollHeight,
+          top: rect?.top ?? 0,
+          bottom: rect?.bottom ?? 0,
+        };
+      });
+
+      expect(before.docScrollHeight).toBeLessThanOrEqual(before.innerHeight + 1);
+      expect(Math.round(before.bottom)).toBe(before.innerHeight);
+
+      // Scroll main pane and attempt window scroll
+      const after = await page.evaluate(() => {
+        const main = document.querySelector("main");
+        if (main) main.scrollTop = 600;
+        window.scrollTo(0, 600);
+        const footer = document.querySelector('[data-testid="transport-bar"]');
+        const rect = footer?.getBoundingClientRect();
+        return {
+          windowScrollY: window.scrollY,
+          top: rect?.top ?? 0,
+          bottom: rect?.bottom ?? 0,
+        };
+      });
+
+      expect(after.windowScrollY).toBe(0);
+      expect(Math.round(after.top)).toBe(Math.round(before.top));
+      expect(Math.round(after.bottom)).toBe(Math.round(before.bottom));
+    }
+  });
 });

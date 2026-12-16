@@ -107,7 +107,7 @@ export function TransportBar() {
     <footer
       aria-label="Studio transport"
       data-testid="transport-bar"
-      className="shrink-0 px-4 py-2.5"
+      className="sticky bottom-0 z-40 shrink-0 px-4 py-2.5"
       style={{
         backgroundColor: "var(--studio-rail)",
         borderTop: "1px solid var(--studio-border)",
