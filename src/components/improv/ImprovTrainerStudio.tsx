@@ -86,9 +86,15 @@ import { BackingMixerPanel } from "./BackingMixerPanel";
 import { CallResponsePanel } from "./CallResponsePanel";
 import { EarTrainingPanel } from "./EarTrainingPanel";
 import { ProgressionEditorPanel } from "./ProgressionEditorPanel";
+import { RiffBandPanel } from "./RiffBandPanel";
 import { TrainingModePanel } from "./TrainingModePanel";
 
-type ImprovStudioMode = "explore" | "training" | "call-response" | "ear";
+type ImprovStudioMode =
+  | "explore"
+  | "training"
+  | "call-response"
+  | "ear"
+  | "riff-band";
 
 const IMPROV_MODE_TABS: readonly {
   id: ImprovStudioMode;
@@ -105,6 +111,7 @@ const IMPROV_MODE_TABS: readonly {
     icon: AudioWaveform,
   },
   { id: "ear", label: "Ear Training", badge: "50/75/100% Blind", icon: Ear },
+  { id: "riff-band", label: "Riff Band", badge: "Riff → Stems", icon: Layers },
 ] as const;
 
 const STRING_OPTIONS = [
@@ -1161,6 +1168,10 @@ export function ImprovTrainerStudio() {
     } else if (nextMode === "call-response") {
       setCrError(null);
       prevCrPhaseRef.current = "call";
+    } else if (nextMode === "riff-band") {
+      setBackingActive(false);
+      getStudioBackingEngine().stop();
+      setPlaying(false);
     }
   };
 
@@ -2077,12 +2088,12 @@ export function ImprovTrainerStudio() {
         </div>
       </header>
 
-      {/* M10 Studio Mode Switcher: Explore | Training Mode | Call & Response | Ear Training */}
+      {/* M10 & M11 Studio Mode Switcher */}
       <nav
         aria-label="Improv practice modes"
         role="tablist"
         data-testid="improv-mode-tablist"
-        className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4"
+        className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5"
       >
         {IMPROV_MODE_TABS.map((tab) => {
           const Icon = tab.icon;
@@ -2095,7 +2106,7 @@ export function ImprovTrainerStudio() {
               aria-selected={active}
               data-testid={`improv-mode-tab-${tab.id}`}
               onClick={() => handleSelectStudioMode(tab.id)}
-              className="flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left transition-colors"
+              className="studio-tab flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left transition-colors"
               style={{
                 backgroundColor: active
                   ? "var(--studio-surface-hover)"
@@ -2212,6 +2223,10 @@ export function ImprovTrainerStudio() {
         />
       ) : null}
 
+      {studioMode === "riff-band" ? <RiffBandPanel /> : null}
+
+      {studioMode !== "riff-band" ? (
+        <>
       {/* 1. Progression Library & Bar/Chord Grid Editor (LOV-272) */}
       <ProgressionEditorPanel
         progressions={progressions}
@@ -2811,6 +2826,8 @@ export function ImprovTrainerStudio() {
             </div>
           )}
         </section>
+      ) : null}
+        </>
       ) : null}
     </div>
   );

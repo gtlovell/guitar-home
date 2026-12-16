@@ -11,7 +11,9 @@ from typing import Literal
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 
+from .accompaniment import generate_accompaniment
 from .beats import track_beats
 from .config import ARTIFACTS_DIR, WORKER_VERSION, detect_capabilities
 from .jobs import job_manager
@@ -201,6 +203,80 @@ async def create_transcribe_job(
     return record.to_dict()
 
 
+class AccompanimentChordInput(BaseModel):
+    bar: int = 1
+    symbol: str = "Am"
+    root_pc: int = 9
+    quality: str = "minor"
+
+
+class AccompanimentJobRequest(BaseModel):
+    bpm: float = 110.0
+    key: str = "A minor"
+    time_signature: str = "4/4"
+    bars: int = 4
+    style_preset: str = "tight_funk"
+    style_prompt: str = "tight funk pocket"
+    include_keys: bool = True
+    chords: list[AccompanimentChordInput] = []
+
+
+@app.post("/jobs/accompaniment", status_code=202)
+async def create_accompaniment_job(
+    payload: AccompanimentJobRequest,
+) -> dict[str, object]:
+    record = job_manager.create(kind="accompaniment", model="local-accompaniment")
+    job_dir = ARTIFACTS_DIR / record.job_id / "accompaniment"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    output_path = job_dir / "backing.wav"
+
+    def worker() -> None:
+        try:
+            job_manager.update(
+                record.job_id,
+                status="running",
+                progress=5,
+                stage="Starting local accompaniment generation",
+            )
+            result = generate_accompaniment(
+                output_path=output_path,
+                bpm=payload.bpm,
+                key=payload.key,
+                time_signature=payload.time_signature,
+                bars=payload.bars,
+                style_preset=payload.style_preset,
+                style_prompt=payload.style_prompt,
+                include_keys=payload.include_keys,
+                chords=[c.model_dump() for c in payload.chords],
+                on_progress=lambda pct, stage: job_manager.update(
+                    record.job_id,
+                    status="running",
+                    progress=pct,
+                    stage=stage,
+                ),
+            )
+            result["artifact_url"] = f"/jobs/{record.job_id}/artifacts/{result['filename']}"
+            job_manager.update(
+                record.job_id,
+                status="completed",
+                progress=100,
+                stage="Completed",
+                backend=str(result.get("backend", "numpy-accompaniment-fallback")),
+                device=str(result.get("device", "cpu")),
+                result=result,
+            )
+        except Exception as exc:  # pragma: no cover
+            job_manager.update(
+                record.job_id,
+                status="failed",
+                stage="Failed",
+                error=str(exc),
+            )
+
+    threading.Thread(target=worker, daemon=True).start()
+    return record.to_dict()
+
+
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str) -> dict[str, object]:
     record = job_manager.get(job_id)
@@ -245,12 +321,13 @@ async def stream_job_events(job_id: str) -> StreamingResponse:
 def get_job_artifact(job_id: str, filename: str) -> FileResponse:
     if "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid artifact filename")
-    artifact_path = (ARTIFACTS_DIR / job_id / "stems" / filename).resolve()
-    allowed_root = (ARTIFACTS_DIR / job_id / "stems").resolve()
-    if not str(artifact_path).startswith(str(allowed_root)) or not artifact_path.is_file():
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    return FileResponse(
-        path=str(artifact_path),
-        media_type="audio/wav",
-        filename=filename,
-    )
+    for subdir in ("stems", "accompaniment"):
+        allowed_root = (ARTIFACTS_DIR / job_id / subdir).resolve()
+        artifact_path = (allowed_root / filename).resolve()
+        if str(artifact_path).startswith(str(allowed_root)) and artifact_path.is_file():
+            return FileResponse(
+                path=str(artifact_path),
+                media_type="audio/wav",
+                filename=filename,
+            )
+    raise HTTPException(status_code=404, detail="Artifact not found")
