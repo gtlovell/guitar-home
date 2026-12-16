@@ -40,7 +40,9 @@ export interface FretboardHeatmapCell {
     | "blue_note"
     | "bend_target"
     | "scale"
-    | "avoid";
+    | "avoid"
+    | "entry_note"
+    | "landing_target";
   intensity?: number; // 0..1
   label?: string;
   isHotZone?: boolean;
@@ -204,6 +206,30 @@ const HEATMAP_PALETTE: Record<
       fill: "oklch(0.24 0.07 25)",
       stroke: "oklch(0.62 0.18 25)",
       text: "oklch(0.93 0.08 25)",
+    },
+  },
+  entry_note: {
+    hot: {
+      fill: "oklch(0.60 0.21 252)",
+      stroke: "oklch(0.90 0.12 248)",
+      text: "oklch(0.99 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.30 0.12 252)",
+      stroke: "oklch(0.72 0.16 250)",
+      text: "oklch(0.96 0.04 250)",
+    },
+  },
+  landing_target: {
+    hot: {
+      fill: "var(--studio-success)",
+      stroke: "oklch(0.92 0.14 150)",
+      text: "oklch(0.10 0 0)",
+    },
+    dim: {
+      fill: "oklch(0.25 0.075 150)",
+      stroke: "oklch(0.70 0.15 150)",
+      text: "oklch(0.95 0.06 150)",
     },
   },
 };
@@ -507,6 +533,43 @@ export function Fretboard({
           style={{ color: "var(--studio-ink-secondary)" }}
         >
           {heatmapLayer.length > 0 ? (
+            heatmapLayer.some(
+              (c) => c.role === "entry_note" || c.role === "landing_target",
+            ) ? (
+              <>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="h-2.5 w-2.5 rounded-full"
+                    style={{ backgroundColor: "oklch(0.60 0.21 252)" }}
+                  />
+                  <span>In Entry</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="h-2.5 w-2.5 rounded-full"
+                    style={{ backgroundColor: "var(--studio-success)" }}
+                  />
+                  <span>Landing Targets</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="h-2.5 w-2.5 rounded-full"
+                    style={{ backgroundColor: "oklch(0.38 0.07 235)" }}
+                  />
+                  <span>Passing</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="h-2.5 w-2.5 rounded-sm border border-dashed"
+                    style={{
+                      borderColor: "var(--studio-primary-text)",
+                      backgroundColor: "oklch(0.68 0.16 48 / 0.12)",
+                    }}
+                  />
+                  <span>Hot Zone</span>
+                </span>
+              </>
+            ) : (
             <>
               <span className="flex items-center gap-1.5">
                 <span
@@ -554,6 +617,7 @@ export function Fretboard({
                 <span>Hot Zone</span>
               </span>
             </>
+            )
           ) : (
             <>
               <span className="flex items-center gap-1.5">
@@ -874,13 +938,15 @@ export function Fretboard({
                 cell.isHotZone &&
                 (cell.role === "root" ||
                   cell.role === "chord_tone" ||
-                  cell.role === "bend_target") ? (
+                  cell.role === "bend_target" ||
+                  cell.role === "entry_note" ||
+                  cell.role === "landing_target") ? (
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={radius + 3.0}
+                    r={cell.role === "entry_note" ? radius + 4.5 : radius + 3.0}
                     fill={palette.fill}
-                    fillOpacity={0.2}
+                    fillOpacity={cell.role === "entry_note" ? 0.32 : 0.2}
                   />
                 ) : null}
                 <circle

@@ -121,11 +121,16 @@ export interface DailyPlanBuilderInput {
   nowIso?: string;
 }
 
-const DRILL_TAB_LABELS: Record<"bend" | "vibrato" | "legato" | "timing", string> = {
+const DRILL_TAB_LABELS: Record<
+  "bend" | "vibrato" | "legato" | "timing" | "call_response" | "ear",
+  string
+> = {
   bend: "Bend Intonation",
   vibrato: "Vibrato Control",
   legato: "Legato Evenness",
   timing: "Funk Timing & Groove",
+  call_response: "Call & Response",
+  ear: "Ear Training",
 };
 
 function resolveTargetLabel(
@@ -151,6 +156,10 @@ function resolveTargetLabel(
     if (targetId.includes("vibrato")) return `Vibrato Drill · ${targetId}`;
     if (targetId.includes("legato")) return `Legato Drill · ${targetId}`;
     if (targetId.includes("timing")) return `Timing Drill · ${targetId}`;
+    if (targetId.includes("call-response") || targetId.includes("call_response")) {
+      return `Call & Response · ${targetId}`;
+    }
+    if (targetId.includes("ear")) return `Ear Training · ${targetId}`;
     return `Drill · ${targetId}`;
   }
   if (targetType === "lesson") {
@@ -203,6 +212,16 @@ function buildTargetHref(
   const speedQuery =
     speedPercent && speedPercent < 100 ? `&speed=${speedPercent}` : "";
   if (targetType === "drill") {
+    if (
+      drill?.type === "call_response" ||
+      targetId.toLowerCase().includes("call-response") ||
+      targetId.toLowerCase().includes("call_response")
+    ) {
+      return `/improv?mode=call-response${speedQuery}`;
+    }
+    if (drill?.type === "ear" || targetId.toLowerCase().includes("drill-ear")) {
+      return `/improv?mode=ear${speedQuery}`;
+    }
     const tab = inferDrillTab(targetId, drill);
     return `/drills?tab=${tab}${speedQuery}`;
   }

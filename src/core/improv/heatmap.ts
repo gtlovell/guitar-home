@@ -32,7 +32,9 @@ export type HeatmapRole =
   | "blue_note"
   | "bend_target"
   | "scale"
-  | "avoid";
+  | "avoid"
+  | "entry_note"
+  | "landing_target";
 
 export interface ImprovHeatmapCell {
   string: number; // 1..6
@@ -72,6 +74,21 @@ export const DEFAULT_HEATMAP_VISIBILITY: HeatmapLayerVisibility = {
   pentatonic: true,
   blueNote: true,
   bendTargets: true,
+  hotZoneOnly: false,
+};
+
+/**
+ * Progressive visual-fade preset for Training Mode "Chords Only" stage (LOV-280):
+ * keeps only roots, 3rds/5ths/7ths, and chord extensions visible so the player
+ * navigates by harmony without scale/pentatonic training wheels.
+ */
+export const CHORDS_ONLY_HEATMAP_VISIBILITY: HeatmapLayerVisibility = {
+  roots: true,
+  chordTones: true,
+  extensions: true,
+  pentatonic: false,
+  blueNote: false,
+  bendTargets: false,
   hotZoneOnly: false,
 };
 
@@ -276,5 +293,141 @@ export function buildChordFretboardHeatmap(options: {
       allowedStrings: Array.from(hotStrings).sort((a, b) => a - b),
     },
     chordTip,
+  };
+}
+
+export interface CallResponseHeatmapOverlay {
+  entryCell: ImprovHeatmapCell | null;
+  landingCells: ImprovHeatmapCell[];
+  cells: ImprovHeatmapCell[];
+  hotZoneRange: {
+    minFret: number;
+    maxFret: number;
+    allowedStrings: number[];
+  };
+  tip: string;
+}
+
+/**
+ * Build the Call-and-Response fretboard heatmap overlay (LOV-281):
+ * - Highlights a blue `"IN"` entry note (voice-led from the Call phrase's ending pitch
+ *   onto a strong chord/guide tone inside the active fret block).
+ * - Highlights green chord-root & guide-tone/tension target landing notes for the
+ *   active response chord.
+ */
+export function buildCallResponseHeatmap(options: {
+  chord: ParsedChord;
+  style: ImprovStyleId;
+  fretBlock: { minFret: number; maxFret: number };
+  allowedStrings?: readonly number[];
+  referenceMidiPitch?: number | null;
+  tuning?: readonly number[];
+  capo?: number;
+}): CallResponseHeatmapOverlay {
+  const base = buildChordFretboardHeatmap({
+    chord: options.chord,
+    style: options.style,
+    fretBlock: options.fretBlock,
+    allowedStrings: options.allowedStrings,
+    tuning: options.tuning,
+    capo: options.capo,
+    visibility: {
+      roots: true,
+      chordTones: true,
+      extensions: true,
+      pentatonic: true,
+      blueNote: false,
+      bendTargets: false,
+      hotZoneOnly: false,
+    },
+  });
+
+  // Candidate landing targets: chord roots, 3rds/7ths, and extensions (prioritizing hot zone)
+  const targetCandidates = base.cells.filter(
+    (c) => c.role === "root" || c.role === "chord_tone" || c.role === "tension",
+  );
+  const hotTargets = targetCandidates.filter((c) => c.isHotZone);
+  const entryPool = hotTargets.length > 0 ? hotTargets : targetCandidates;
+
+  // Choose the blue "IN" entry note: prefer a guide tone (3rd/7th) or chord tone
+  // closest in pitch to the end of the Call phrase so voice-leading feels natural.
+  const refMidi = options.referenceMidiPitch ?? 62;
+  let entryCell: ImprovHeatmapCell | null = null;
+  let bestScore = Infinity;
+
+  for (const cell of entryPool) {
+    const toneInfo = options.chord.toneRoleMap[cell.pitchClass];
+    const isGuide =
+      toneInfo?.role === "third" || toneInfo?.role === "seventh";
+    const isTension = toneInfo?.role === "extension";
+    const pitchDist = Math.abs(cell.midiPitch - refMidi);
+    // Slight preference for 3rds/7ths & prepared tensions in smooth voice-leading range
+    const roleBonus = isGuide ? -2.2 : isTension ? -1.4 : cell.role === "root" ? -0.6 : 0;
+    const score = pitchDist + roleBonus;
+    if (score < bestScore) {
+      bestScore = score;
+      entryCell = {
+        ...cell,
+        role: "entry_note",
+        label: "IN",
+        intensity: 0.98,
+        isHotZone: true,
+      };
+    }
+  }
+
+  const entryKey = entryCell ? `${entryCell.string}-${entryCell.fret}` : "";
+  const landingCells: ImprovHeatmapCell[] = [];
+  const mergedCells: ImprovHeatmapCell[] = [];
+
+  if (entryCell) {
+    mergedCells.push(entryCell);
+  }
+
+  for (const cell of base.cells) {
+    const key = `${cell.string}-${cell.fret}`;
+    if (key === entryKey) continue;
+
+    if (
+      cell.isHotZone &&
+      (cell.role === "root" || cell.role === "chord_tone" || cell.role === "tension")
+    ) {
+      const landing: ImprovHeatmapCell = {
+        ...cell,
+        role: "landing_target",
+        intensity: 0.92,
+      };
+      landingCells.push(landing);
+      mergedCells.push(landing);
+    } else if (cell.role === "root" || cell.role === "chord_tone") {
+      // Keep out-of-zone chord tones dimmed as landing targets for neck context
+      const landing: ImprovHeatmapCell = {
+        ...cell,
+        role: "landing_target",
+        intensity: 0.54,
+        isHotZone: false,
+      };
+      landingCells.push(landing);
+      mergedCells.push(landing);
+    } else if (cell.isHotZone && cell.role === "pentatonic") {
+      // Keep subtle hot-zone pentatonic cells as passing-tone context
+      mergedCells.push({
+        ...cell,
+        intensity: 0.36,
+      });
+    }
+  }
+
+  const entryText = entryCell
+    ? `Blue IN: ${entryCell.noteName} (S${entryCell.string}/F${entryCell.fret})`
+    : "Blue IN: any chord tone";
+  const tip = `${options.chord.symbol} Response — ${entryText}. Green targets reward 3rds, 7ths, 9/#11 tensions, and roots on strong beats.`;
+
+  return {
+    entryCell,
+    landingCells,
+    cells: mergedCells,
+    hotZoneRange: base.hotZoneRange,
+    tip,
   };
 }

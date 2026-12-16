@@ -1,8 +1,20 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from "react";
 import {
+  AudioWaveform,
+  Compass,
   Dices,
+  Ear,
+  EyeOff,
+  Gauge,
   History,
   Layers,
   Link2,
@@ -12,40 +24,88 @@ import {
   X,
 } from "lucide-react";
 import {
+  CHORDS_ONLY_HEATMAP_VISIBILITY,
   DEFAULT_BACKING_MIX,
   DEFAULT_HEATMAP_VISIBILITY,
+  DEFAULT_TRAINING_RAMP_CONFIG,
   FRET_POSITION_BLOCKS,
   IMPROV_STYLE_LIST,
   PRESET_PROGRESSIONS,
   STANDARD_GUITAR_TUNING,
   buildBackingArrangement,
+  buildCallResponseBackingArrangement,
+  buildCallResponseHeatmap,
+  buildCallResponsePlan,
   buildChordFretboardHeatmap,
+  createTrainingModeState,
   decodeImprovShareParams,
+  decodeWavPcm,
   encodeImprovShareParams,
+  evaluateCallAndResponseTake,
+  evaluateEarTrainingTake,
+  evaluateTrainingModeTake,
   flattenProgressionTimeline,
   generateImprovPhrase,
+  getCallResponsePhaseAtTime,
   getChordSpanAtTime,
   getLessonPlaybackSnapshot,
+  normalizeTrainingRampConfig,
+  resolveEarTrainingVisibility,
+  synthesizeCallResponseDiTake,
+  synthesizePhraseDiTake,
   type BackingChannel,
   type BackingChannelMix,
+  type CallResponseEvaluation,
+  type EarSpeedPreset,
+  type EarTrainingEvaluation,
   type GeneratedPhrase,
   type HeatmapLayerVisibility,
   type ImprovStyleId,
   type Phrase,
   type Progression,
   type ProgressionRecord,
+  type ReviewItem,
+  type TrainingModeState,
+  type TrainingRampConfig,
+  type TrainingTakeEvaluation,
+  type VisualFadeStage,
 } from "@/core";
 import {
   Fretboard,
   type FretboardHeatmapCell,
+  type FretboardNoteErrorMarker,
   type FretboardNoteMarker,
 } from "@/components/fretboard/Fretboard";
 import { AlphaTabPlayer } from "@/components/lesson/AlphaTabPlayer";
 import { getStudioBackingEngine } from "@/lib/audio/backing-engine";
 import { ensureStudioAudioContextRunning } from "@/lib/audio/audio-context";
+import { getDryDiInputManager } from "@/lib/audio/di-input";
+import { analyzeDiTakeInWorker } from "@/lib/audio/take-analyzer-client";
 import { useTransportStore } from "@/lib/transport/transport-store";
 import { BackingMixerPanel } from "./BackingMixerPanel";
+import { CallResponsePanel } from "./CallResponsePanel";
+import { EarTrainingPanel } from "./EarTrainingPanel";
 import { ProgressionEditorPanel } from "./ProgressionEditorPanel";
+import { TrainingModePanel } from "./TrainingModePanel";
+
+type ImprovStudioMode = "explore" | "training" | "call-response" | "ear";
+
+const IMPROV_MODE_TABS: readonly {
+  id: ImprovStudioMode;
+  label: string;
+  badge: string;
+  icon: typeof Compass;
+}[] = [
+  { id: "explore", label: "Explore", badge: "Heatmap & Backing", icon: Compass },
+  { id: "training", label: "Training Mode", badge: "Ramp & Fade", icon: Gauge },
+  {
+    id: "call-response",
+    label: "Call & Response",
+    badge: "IN & Landing",
+    icon: AudioWaveform,
+  },
+  { id: "ear", label: "Ear Training", badge: "50/75/100% Blind", icon: Ear },
+] as const;
 
 const STRING_OPTIONS = [
   { num: 1, label: "1 e" },
@@ -121,6 +181,12 @@ export function ImprovTrainerStudio() {
   const liveCentsDeviation = useTransportStore((s) => s.liveCentsDeviation);
   const livePitchConfidence = useTransportStore((s) => s.livePitchConfidence);
   const liveGated = useTransportStore((s) => s.liveGated);
+  const noiseGateDb = useTransportStore((s) => s.noiseGateDb);
+  const activeDeviceProfile = useTransportStore((s) => s.activeDeviceProfile);
+  const calibratedLatencyMs = activeDeviceProfile?.inputLatencyMs ?? 0;
+
+  // M10 Advanced Improv Studio Mode state
+  const [studioMode, setStudioMode] = useState<ImprovStudioMode>("explore");
 
   const setPlaying = useTransportStore((s) => s.setPlaying);
   const seek = useTransportStore((s) => s.seek);
@@ -153,6 +219,54 @@ export function ImprovTrainerStudio() {
       seed: 4207,
     }),
   );
+
+  // M10 LOV-280: Training Mode state (locked phrase, auto tempo ramp, visual fade)
+  const [lockedPhrase, setLockedPhrase] = useState<GeneratedPhrase | null>(null);
+  const [trainingState, setTrainingState] = useState<TrainingModeState>(() =>
+    createTrainingModeState(
+      {
+        id: "phrase-initial",
+        seed: 4207,
+        tempoBpm: PRESET_PROGRESSIONS[0]!.tempo,
+      },
+      DEFAULT_TRAINING_RAMP_CONFIG,
+    ),
+  );
+  const [trainingEval, setTrainingEval] =
+    useState<TrainingTakeEvaluation | null>(null);
+  const [trainingBusy, setTrainingBusy] = useState(false);
+  const [trainingRecording, setTrainingRecording] = useState(false);
+  const [trainingSavedId, setTrainingSavedId] = useState<string | null>(null);
+  const [trainingError, setTrainingError] = useState<string | null>(null);
+
+  // M10 LOV-281: Call & Response state
+  const [crAutoCapture, setCrAutoCapture] = useState(false);
+  const [crRecording, setCrRecording] = useState(false);
+  const [crBusy, setCrBusy] = useState(false);
+  const [crEval, setCrEval] = useState<CallResponseEvaluation | null>(null);
+  const [crCycleCount, setCrCycleCount] = useState(0);
+  const [crSavedId, setCrSavedId] = useState<string | null>(null);
+  const [crError, setCrError] = useState<string | null>(null);
+  const prevCrPhaseRef = useRef<"call" | "response">("call");
+
+  // M10 LOV-282: Ear Training state
+  const [earSpeed, setEarSpeed] = useState<EarSpeedPreset>(75);
+  const [earStartingNoteOnly, setEarStartingNoteOnly] = useState(false);
+  const [earPeeking, setEarPeeking] = useState(false);
+  const [earRevealed, setEarRevealed] = useState(false);
+  const [earPeeksUsed, setEarPeeksUsed] = useState(0);
+  const [earRecording, setEarRecording] = useState(false);
+  const [earBusy, setEarBusy] = useState(false);
+  const [earEval, setEarEval] = useState<EarTrainingEvaluation | null>(null);
+  const [earSavedReview, setEarSavedReview] = useState<ReviewItem | null>(null);
+  const [earError, setEarError] = useState<string | null>(null);
+  const [earHistory, setEarHistory] = useState<
+    Array<{ matchPercent: number; blindSolve: boolean }>
+  >([]);
+
+  // Effective phrase used for playback/display (respects locked phrase in Training Mode)
+  const displayPhrase =
+    studioMode === "training" && lockedPhrase ? lockedPhrase : activePhrase;
 
   // Hydrate URL share params + SQLite progressions & phrase history on mount
   const hydratedUrlRef = useRef(false);
@@ -196,9 +310,19 @@ export function ImprovTrainerStudio() {
         // Ignore history hydrate failure
       }
 
-      // Apply shareable URL seed/state params if present
+      // Apply shareable URL seed/state params & optional M10 ?mode= deep-link if present
       if (!cancelled && !hydratedUrlRef.current && typeof window !== "undefined") {
         hydratedUrlRef.current = true;
+        const rawParams = new URLSearchParams(window.location.search);
+        const modeParam = rawParams.get("mode");
+        if (
+          modeParam === "training" ||
+          modeParam === "call-response" ||
+          modeParam === "ear" ||
+          modeParam === "explore"
+        ) {
+          setStudioMode(modeParam);
+        }
         const urlState = decodeImprovShareParams(window.location.search);
         if (Object.keys(urlState).length > 0) {
           const matchedProg =
@@ -357,17 +481,54 @@ export function ImprovTrainerStudio() {
     [activeProgression, tempoBpm],
   );
 
-  const backingArrangement = useMemo(
+  // M10 LOV-281: Call-and-Response Plan & Lead-Muted Response Arrangement
+  const callResponsePlan = useMemo(
     () =>
-      buildBackingArrangement({
+      buildCallResponsePlan({
         progression: activeProgression,
+        phrase: displayPhrase,
         style,
         tempoBpm,
-        phraseNotes: activePhrase.lessonDocument.notes,
         beatsPerBar: 4,
       }),
-    [activeProgression, style, tempoBpm, activePhrase.lessonDocument.notes],
+    [activeProgression, displayPhrase, style, tempoBpm],
   );
+
+  const callResponsePhase = useMemo(
+    () => getCallResponsePhaseAtTime(callResponsePlan, currentTime),
+    [callResponsePlan, currentTime],
+  );
+
+  // M10 LOV-282: Ear-Training strict visibility flags
+  const earVisibility = useMemo(
+    () =>
+      resolveEarTrainingVisibility({
+        startingNoteOnly: earStartingNoteOnly,
+        isPeeking: earPeeking,
+        isRevealed: earRevealed,
+      }),
+    [earStartingNoteOnly, earPeeking, earRevealed],
+  );
+
+  const backingArrangement = useMemo(() => {
+    if (studioMode === "call-response") {
+      return buildCallResponseBackingArrangement(callResponsePlan);
+    }
+    return buildBackingArrangement({
+      progression: activeProgression,
+      style,
+      tempoBpm,
+      phraseNotes: displayPhrase.lessonDocument.notes,
+      beatsPerBar: 4,
+    });
+  }, [
+    studioMode,
+    callResponsePlan,
+    activeProgression,
+    style,
+    tempoBpm,
+    displayPhrase.lessonDocument.notes,
+  ]);
 
   // Sync backing engine arrangement, mix, seek & play state cleanly
   useEffect(() => {
@@ -431,6 +592,16 @@ export function ImprovTrainerStudio() {
   }, [isPlaying]);
 
   // Dynamic Chord-Tone Fretboard Heatmap updating on every chord change
+  const effectiveHeatmapVisibility: HeatmapLayerVisibility = useMemo(() => {
+    if (
+      studioMode === "training" &&
+      trainingState.visualFadeStage === "chords_only"
+    ) {
+      return CHORDS_ONLY_HEATMAP_VISIBILITY;
+    }
+    return heatmapVis;
+  }, [studioMode, trainingState.visualFadeStage, heatmapVis]);
+
   const heatmapResult = useMemo(
     () =>
       buildChordFretboardHeatmap({
@@ -440,65 +611,204 @@ export function ImprovTrainerStudio() {
         allowedStrings,
         tuning: STANDARD_GUITAR_TUNING,
         capo: 0,
-        visibility: heatmapVis,
+        visibility: effectiveHeatmapVisibility,
       }),
-    [activeChordSpan.parsed, style, fretBlock, allowedStrings, heatmapVis],
+    [
+      activeChordSpan.parsed,
+      style,
+      fretBlock,
+      allowedStrings,
+      effectiveHeatmapVisibility,
+    ],
   );
 
-  const fretboardHeatmapCells: FretboardHeatmapCell[] = useMemo(
-    () =>
-      heatmapResult.cells.map((c) => ({
+  // M10 LOV-281: Call-and-Response blue "IN" entry + green target landing heatmap
+  const callResponseHeatmap = useMemo(() => {
+    const lastCallMidi =
+      callResponsePlan.callNotes.length > 0
+        ? callResponsePlan.callNotes[callResponsePlan.callNotes.length - 1]!
+            .midiPitch
+        : null;
+    return buildCallResponseHeatmap({
+      chord: callResponsePhase.activeChordSpan.parsed,
+      style,
+      fretBlock: displayPhrase.fretBlock,
+      allowedStrings: displayPhrase.allowedStrings,
+      referenceMidiPitch: lastCallMidi,
+      tuning: STANDARD_GUITAR_TUNING,
+      capo: 0,
+    });
+  }, [
+    callResponsePlan.callNotes,
+    callResponsePhase.activeChordSpan.parsed,
+    style,
+    displayPhrase.fretBlock,
+    displayPhrase.allowedStrings,
+  ]);
+
+  const fretboardHeatmapCells: FretboardHeatmapCell[] = useMemo(() => {
+    if (
+      studioMode === "training" &&
+      trainingState.visualFadeStage === "hidden"
+    ) {
+      return [];
+    }
+    if (studioMode === "ear" && !earVisibility.showHeatmap) {
+      return [];
+    }
+    if (studioMode === "call-response") {
+      return callResponseHeatmap.cells.map((c) => ({
         string: c.string,
         fret: c.fret,
         role: c.role,
         intensity: c.intensity,
         label: c.label,
         isHotZone: c.isHotZone,
-      })),
-    [heatmapResult.cells],
-  );
+      }));
+    }
+    return heatmapResult.cells.map((c) => ({
+      string: c.string,
+      fret: c.fret,
+      role: c.role,
+      intensity: c.intensity,
+      label: c.label,
+      isHotZone: c.isHotZone,
+    }));
+  }, [
+    studioMode,
+    trainingState.visualFadeStage,
+    earVisibility.showHeatmap,
+    callResponseHeatmap.cells,
+    heatmapResult.cells,
+  ]);
 
   // Synced active & upcoming phrase notes on the fretboard
   const playbackSnapshot = useMemo(
     () =>
       getLessonPlaybackSnapshot(
-        activePhrase.lessonDocument,
+        displayPhrase.lessonDocument,
         currentTime % Math.max(0.5, timeline.totalDurationSec),
         1.5,
       ),
-    [activePhrase.lessonDocument, currentTime, timeline.totalDurationSec],
+    [displayPhrase.lessonDocument, currentTime, timeline.totalDurationSec],
   );
 
-  const activeFretMarkers: FretboardNoteMarker[] = useMemo(
-    () =>
-      playbackSnapshot.activeNotes.map((n) => ({
-        id: n.id,
-        string: n.string,
-        fret: n.fret,
-        midiPitch: n.midiPitch,
-        leftFinger: n.leftFinger,
-        rightFinger: n.rightFinger,
-        fingeringSource: n.fingeringSource,
-        confidence: n.confidence,
-        techniques: n.techniques,
-        bendSemitones: n.bendSemitones,
-      })),
-    [playbackSnapshot.activeNotes],
-  );
+  const activeFretMarkers: FretboardNoteMarker[] = useMemo(() => {
+    if (
+      studioMode === "training" &&
+      trainingState.visualFadeStage !== "full_guide"
+    ) {
+      return [];
+    }
+    if (studioMode === "call-response" && callResponsePhase.phase === "response") {
+      return [];
+    }
+    if (studioMode === "ear") {
+      if (earVisibility.showStartingNoteOnly && displayPhrase.notes[0]) {
+        const first = displayPhrase.notes[0];
+        return [
+          {
+            id: `ear-start-${first.id}`,
+            string: first.string,
+            fret: first.fret,
+            midiPitch: first.midiPitch,
+            label: "1st",
+          },
+        ];
+      }
+      if (!earVisibility.showFullPhraseNotes) {
+        return [];
+      }
+    }
+    return playbackSnapshot.activeNotes.map((n) => ({
+      id: n.id,
+      string: n.string,
+      fret: n.fret,
+      midiPitch: n.midiPitch,
+      leftFinger: n.leftFinger,
+      rightFinger: n.rightFinger,
+      fingeringSource: n.fingeringSource,
+      confidence: n.confidence,
+      techniques: n.techniques,
+      bendSemitones: n.bendSemitones,
+    }));
+  }, [
+    studioMode,
+    trainingState.visualFadeStage,
+    callResponsePhase.phase,
+    earVisibility.showStartingNoteOnly,
+    earVisibility.showFullPhraseNotes,
+    displayPhrase.notes,
+    playbackSnapshot.activeNotes,
+  ]);
 
-  const upcomingFretMarkers: FretboardNoteMarker[] = useMemo(
-    () =>
-      playbackSnapshot.upcomingNotes.map((n) => ({
-        id: n.id,
-        string: n.string,
-        fret: n.fret,
-        midiPitch: n.midiPitch,
-        leftFinger: n.leftFinger,
-        fingeringSource: n.fingeringSource,
-        confidence: n.confidence,
-      })),
-    [playbackSnapshot.upcomingNotes],
-  );
+  const upcomingFretMarkers: FretboardNoteMarker[] = useMemo(() => {
+    if (
+      studioMode === "training" &&
+      trainingState.visualFadeStage !== "full_guide"
+    ) {
+      return [];
+    }
+    if (studioMode === "call-response") {
+      return [];
+    }
+    if (studioMode === "ear" && !earVisibility.showFullPhraseNotes) {
+      return [];
+    }
+    return playbackSnapshot.upcomingNotes.map((n) => ({
+      id: n.id,
+      string: n.string,
+      fret: n.fret,
+      midiPitch: n.midiPitch,
+      leftFinger: n.leftFinger,
+      fingeringSource: n.fingeringSource,
+      confidence: n.confidence,
+    }));
+  }, [
+    studioMode,
+    trainingState.visualFadeStage,
+    earVisibility.showFullPhraseNotes,
+    playbackSnapshot.upcomingNotes,
+  ]);
+
+  const fretboardErrorMarkers: FretboardNoteErrorMarker[] = useMemo(() => {
+    if (
+      studioMode === "training" &&
+      trainingState.visualFadeStage === "full_guide" &&
+      trainingEval
+    ) {
+      return trainingEval.scoring.evaluatedNotes.map((ev) => ({
+        string: ev.string,
+        fret: ev.fret,
+        status: ev.status,
+        centsError: ev.noteResult.cents_error,
+        timingOffsetMs: ev.noteResult.onset_offset_ms,
+      }));
+    }
+    return [];
+  }, [studioMode, trainingState.visualFadeStage, trainingEval]);
+
+  const fretboardHotZoneRange = useMemo(() => {
+    if (
+      studioMode === "training" &&
+      trainingState.visualFadeStage === "hidden"
+    ) {
+      return null;
+    }
+    if (studioMode === "ear" && !earVisibility.showHeatmap) {
+      return null;
+    }
+    if (studioMode === "call-response") {
+      return callResponseHeatmap.hotZoneRange;
+    }
+    return heatmapResult.hotZoneRange;
+  }, [
+    studioMode,
+    trainingState.visualFadeStage,
+    earVisibility.showHeatmap,
+    callResponseHeatmap.hotZoneRange,
+    heatmapResult.hotZoneRange,
+  ]);
 
   // Sync global transport with this progression cleanly (preserving speed)
   const syncTransportForBacking = useCallback(
@@ -830,6 +1140,788 @@ export function ImprovTrainerStudio() {
     }));
   };
 
+  // =========================================================================
+  // M10 LOV-280: Training Mode Handlers (Lock, Ramp, Fade, DI Score & Save)
+  // =========================================================================
+
+  const handleSelectStudioMode = (nextMode: ImprovStudioMode) => {
+    setStudioMode(nextMode);
+    if (nextMode === "training") {
+      const target = lockedPhrase ?? activePhrase;
+      setTrainingState((prev) =>
+        prev.lockedPhraseId === target.id
+          ? prev
+          : createTrainingModeState(target, prev.config, prev.visualFadeStage),
+      );
+      setSpeed(trainingState.currentSpeedPercent);
+    } else if (nextMode === "ear") {
+      setSpeed(earSpeed);
+      setEarPeeking(false);
+      setEarRevealed(false);
+    } else if (nextMode === "call-response") {
+      setCrError(null);
+      prevCrPhaseRef.current = "call";
+    }
+  };
+
+  const handleLockCurrentPhrase = () => {
+    setLockedPhrase(activePhrase);
+    const nextState = createTrainingModeState(
+      activePhrase,
+      trainingState.config,
+      "full_guide",
+    );
+    setTrainingState(nextState);
+    setTrainingEval(null);
+    setTrainingSavedId(null);
+    setTrainingError(null);
+    setSpeed(nextState.currentSpeedPercent);
+    if (!savedPhraseIds.has(activePhrase.id)) {
+      void persistPhraseToSqlite(activePhrase, favoriteIds.has(activePhrase.id));
+    }
+  };
+
+  const handleUnlockPhrase = () => {
+    setLockedPhrase(null);
+  };
+
+  const handleLockFavoritePhrase = (saved: Phrase) => {
+    const prog =
+      progressions.find((p) => p.id === saved.progression_id) ?? activeProgression;
+    const seedMatch = /seed:(\d+)/.exec(saved.position);
+    const bpmMatch = /bpm:(\d+)/.exec(saved.position);
+    const fretMatch = /(\d+)[–-](\d+)/.exec(saved.position);
+    const strMatch = /s:([\d,]+)/.exec(saved.position);
+
+    const parsedSeed = seedMatch ? Number(seedMatch[1]) : seed;
+    const parsedBpm = bpmMatch ? Number(bpmMatch[1]) : prog.tempo;
+    const parsedBlock = fretMatch
+      ? {
+          minFret: Number(fretMatch[1]),
+          maxFret: Number(fretMatch[2]),
+          label: `Frets ${fretMatch[1]}–${fretMatch[2]}`,
+        }
+      : fretBlock;
+    const parsedStrings = strMatch
+      ? strMatch[1]!
+          .split(",")
+          .map(Number)
+          .filter((n) => n >= 1 && n <= 6)
+      : allowedStrings;
+    const parsedStyle = IMPROV_STYLE_LIST.some((s) => s.id === saved.style)
+      ? (saved.style as ImprovStyleId)
+      : style;
+
+    const restored = generateImprovPhrase({
+      progression: prog,
+      style: parsedStyle,
+      difficulty: saved.difficulty,
+      tempoBpm: parsedBpm,
+      allowedStrings: parsedStrings.length > 0 ? parsedStrings : [1, 2, 3, 4],
+      fretBlock: parsedBlock,
+      seed: parsedSeed,
+    });
+    const withId: GeneratedPhrase = { ...restored, id: saved.id };
+    setSelectedProgId(prog.id);
+    setStyle(parsedStyle);
+    setDifficulty(saved.difficulty);
+    setTempoBpm(parsedBpm);
+    setFretBlock(parsedBlock);
+    setAllowedStrings(parsedStrings.length > 0 ? parsedStrings : [1, 2, 3, 4]);
+    setSeed(parsedSeed);
+    setActivePhrase(withId);
+    setLockedPhrase(withId);
+    const nextState = createTrainingModeState(
+      withId,
+      trainingState.config,
+      "full_guide",
+    );
+    setTrainingState(nextState);
+    setTrainingEval(null);
+    setSpeed(nextState.currentSpeedPercent);
+  };
+
+  const handleUpdateTrainingConfig = (patch: Partial<TrainingRampConfig>) => {
+    setTrainingState((prev) => {
+      const nextCfg = normalizeTrainingRampConfig({ ...prev.config, ...patch });
+      const nextSpeed =
+        patch.startSpeedPercent !== undefined && prev.totalAttempts === 0
+          ? nextCfg.startSpeedPercent
+          : Math.max(
+              nextCfg.startSpeedPercent,
+              Math.min(nextCfg.targetSpeedPercent, prev.currentSpeedPercent),
+            );
+      setSpeed(nextSpeed);
+      return {
+        ...prev,
+        config: nextCfg,
+        currentSpeedPercent: nextSpeed,
+      };
+    });
+  };
+
+  const handleSelectTrainingFadeStage = (stage: VisualFadeStage) => {
+    setTrainingState((prev) => ({ ...prev, visualFadeStage: stage }));
+  };
+
+  const handleResetTrainingSession = () => {
+    const target = lockedPhrase ?? activePhrase;
+    const reset = createTrainingModeState(target, trainingState.config, "full_guide");
+    setTrainingState(reset);
+    setTrainingEval(null);
+    setTrainingSavedId(null);
+    setTrainingError(null);
+    setSpeed(reset.currentSpeedPercent);
+  };
+
+  const scoreTrainingSamples = useCallback(
+    async (
+      samples: Float32Array,
+      sampleRate: number,
+      overrideLatencyMs?: number,
+    ) => {
+      setTrainingBusy(true);
+      setTrainingError(null);
+      setTrainingSavedId(null);
+      const phraseTarget = lockedPhrase ?? activePhrase;
+      const latencyToApply = overrideLatencyMs ?? calibratedLatencyMs;
+
+      try {
+        const analyzed = await analyzeDiTakeInWorker(samples, {
+          sampleRate,
+          noiseGateDb,
+          latencyCompensationMs: latencyToApply,
+        });
+
+        const attemptId = `attempt-training-${Date.now()}`;
+        const evalResult = evaluateTrainingModeTake({
+          attemptId,
+          phrase: phraseTarget,
+          state: trainingState,
+          analysis: analyzed.result,
+          deviceInputLatencyMs: latencyToApply,
+        });
+
+        setTrainingEval(evalResult);
+        setTrainingState(evalResult.nextState);
+        setSpeed(evalResult.nextSpeedPercent);
+
+        // Ensure phrase exists in SQLite so Progress displays its rich label
+        if (!savedPhraseIds.has(phraseTarget.id)) {
+          await persistPhraseToSqlite(
+            phraseTarget,
+            favoriteIds.has(phraseTarget.id),
+          );
+        }
+
+        // Persist scored phrase training attempt to SQLite -> updates Progress clean tempo ceilings
+        const res = await fetch("/api/attempts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: attemptId,
+            target_type: "phrase",
+            target_id: phraseTarget.id,
+            tempo: phraseTarget.tempoBpm,
+            speed: evalResult.previousSpeedPercent / 100,
+            score: {
+              pitch_accuracy: evalResult.scoring.score.pitch_accuracy,
+              bend_accuracy: evalResult.scoring.score.bend_accuracy,
+              vibrato_score: evalResult.scoring.score.vibrato_score,
+              timing_offset_ms: evalResult.scoring.score.timing_offset_ms,
+              timing_sd_ms: evalResult.scoring.score.timing_sd_ms,
+              legato_evenness: evalResult.scoring.score.legato_evenness,
+              chord_tone_targeting: evalResult.scoring.score.chord_tone_targeting,
+              overall: evalResult.scoring.score.overall,
+            },
+            note_results: evalResult.scoring.noteResults.map((nr) => ({
+              id: nr.id,
+              expected_note_id: nr.expected_note_id,
+              detected_pitch: nr.detected_pitch,
+              cents_error: nr.cents_error,
+              onset_offset_ms: nr.onset_offset_ms,
+              detected: nr.detected,
+              confidence: nr.confidence,
+            })),
+            plan_json: {
+              mode: "m10-training-ramp",
+              visualFadeStage: evalResult.previousFadeStage,
+              nextFadeStage: evalResult.nextFadeStage,
+              passedStage: evalResult.takeRecord.passedStage,
+            },
+          }),
+        });
+        if (res.ok) {
+          setTrainingSavedId(attemptId);
+        }
+      } catch (err) {
+        setTrainingError(
+          err instanceof Error ? err.message : "Failed to score training take",
+        );
+      } finally {
+        setTrainingBusy(false);
+      }
+    },
+    [
+      lockedPhrase,
+      activePhrase,
+      calibratedLatencyMs,
+      noiseGateDb,
+      trainingState,
+      setSpeed,
+      savedPhraseIds,
+      persistPhraseToSqlite,
+      favoriteIds,
+    ],
+  );
+
+  const handleToggleTrainingLiveRecord = async () => {
+    const di = getDryDiInputManager();
+    if (trainingRecording) {
+      setTrainingRecording(false);
+      setPlaying(false);
+      setBackingActive(false);
+      const take = di.stopTakeRecording(calibratedLatencyMs);
+      if (take.alignedSamples.length === 0) {
+        setTrainingError(
+          "No dry-DI samples captured. Connect your USB interface in Audio & Settings.",
+        );
+        return;
+      }
+      await scoreTrainingSamples(take.alignedSamples, take.sampleRate, 0);
+      return;
+    }
+
+    setTrainingError(null);
+    if (!di.isArmed()) {
+      try {
+        await di.armInput({
+          noiseGateDb,
+          latencyCompensationMs: calibratedLatencyMs,
+        });
+      } catch {
+        setTrainingError(
+          "Dry-DI microphone/interface permission not granted. You can also upload a WAV or run DI Synth Verify.",
+        );
+        return;
+      }
+    }
+    setSpeed(trainingState.currentSpeedPercent);
+    syncTransportForBacking(activeProgression, tempoBpm, true);
+    di.startTakeRecording(0);
+    setTrainingRecording(true);
+  };
+
+  const handleUploadTrainingWav = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const decoded = decodeWavPcm(bytes);
+      const mono = decoded.channels[0];
+      if (!mono || mono.length === 0) {
+        throw new Error("WAV file contains no audio samples");
+      }
+      await scoreTrainingSamples(mono, decoded.sampleRate, 0);
+    } catch (err) {
+      setTrainingError(
+        err instanceof Error ? err.message : "Could not decode WAV file",
+      );
+    }
+  };
+
+  const handleSimulateTrainingTake = async (quality: "clean" | "sloppy") => {
+    const phraseTarget = lockedPhrase ?? activePhrase;
+    if (!lockedPhrase) {
+      setLockedPhrase(phraseTarget);
+    }
+    const synth = synthesizePhraseDiTake(phraseTarget, {
+      speedPercent: trainingState.currentSpeedPercent,
+      quality,
+    });
+    await scoreTrainingSamples(synth.samples, synth.sampleRate, 0);
+  };
+
+  // =========================================================================
+  // M10 LOV-281: Call & Response Handlers (Loop, Phase Capture, Score & Save)
+  // =========================================================================
+
+  const scoreCallResponseSamples = useCallback(
+    async (
+      samples: Float32Array,
+      sampleRate: number,
+      overrideLatencyMs?: number,
+    ) => {
+      setCrBusy(true);
+      setCrError(null);
+      setCrSavedId(null);
+      const latencyToApply = overrideLatencyMs ?? calibratedLatencyMs;
+
+      try {
+        const analyzed = await analyzeDiTakeInWorker(samples, {
+          sampleRate,
+          noiseGateDb,
+          latencyCompensationMs: latencyToApply,
+        });
+
+        const attemptId = `attempt-cr-${Date.now()}`;
+        const evalResult = evaluateCallAndResponseTake({
+          attemptId,
+          plan: callResponsePlan,
+          analysis: analyzed.result,
+          speedPercent: speed,
+          deviceInputLatencyMs: latencyToApply,
+        });
+
+        setCrEval(evalResult);
+        setCrCycleCount((c) => c + 1);
+
+        const drillId = `drill-call-response-${activeProgression.id}`;
+        const res = await fetch("/api/attempts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: attemptId,
+            target_type: "drill",
+            target_id: drillId,
+            tempo: callResponsePlan.tempoBpm,
+            speed: speed / 100,
+            drill: {
+              id: drillId,
+              type: "call_response",
+              settings_json: {
+                progressionId: activeProgression.id,
+                progressionName: activeProgression.name,
+                style,
+                callBars: callResponsePlan.callBars,
+                responseBars: callResponsePlan.responseBars,
+                entryNote: callResponsePlan.entryNote?.noteName ?? null,
+                phraseResolutionScore: evalResult.phraseResolutionScore,
+              },
+            },
+            score: {
+              pitch_accuracy: evalResult.score.pitch_accuracy,
+              bend_accuracy: evalResult.score.bend_accuracy,
+              vibrato_score: evalResult.score.vibrato_score,
+              timing_offset_ms: evalResult.score.timing_offset_ms,
+              timing_sd_ms: evalResult.score.timing_sd_ms,
+              legato_evenness: evalResult.score.legato_evenness,
+              chord_tone_targeting: evalResult.score.chord_tone_targeting,
+              overall: evalResult.score.overall,
+            },
+            note_results: evalResult.noteResults.map((nr) => ({
+              id: nr.id,
+              expected_note_id: nr.expected_note_id,
+              detected_pitch: nr.detected_pitch,
+              cents_error: nr.cents_error,
+              onset_offset_ms: nr.onset_offset_ms,
+              detected: nr.detected,
+              confidence: nr.confidence,
+            })),
+          }),
+        });
+        if (res.ok) {
+          setCrSavedId(attemptId);
+        }
+      } catch (err) {
+        setCrError(
+          err instanceof Error
+            ? err.message
+            : "Failed to score Call-and-Response take",
+        );
+      } finally {
+        setCrBusy(false);
+      }
+    },
+    [
+      calibratedLatencyMs,
+      noiseGateDb,
+      callResponsePlan,
+      speed,
+      activeProgression.id,
+      activeProgression.name,
+      style,
+    ],
+  );
+
+  // Auto-arm & score DI capture across Call -> Response -> Call phase boundaries
+  useEffect(() => {
+    if (studioMode !== "call-response" || !isPlaying || !backingActive) {
+      prevCrPhaseRef.current = callResponsePhase.phase;
+      return;
+    }
+
+    const prevPhase = prevCrPhaseRef.current;
+    const nextPhase = callResponsePhase.phase;
+    prevCrPhaseRef.current = nextPhase;
+
+    if (!crAutoCapture) return;
+    const di = getDryDiInputManager();
+
+    if (prevPhase === "call" && nextPhase === "response") {
+      if (di.isArmed() && !crRecording) {
+        try {
+          di.startTakeRecording(0);
+          setCrRecording(true);
+        } catch {
+          // Ignore if worklet not armed yet
+        }
+      }
+    } else if (prevPhase === "response" && nextPhase === "call") {
+      if (crRecording) {
+        setCrRecording(false);
+        const take = di.stopTakeRecording(calibratedLatencyMs);
+        if (take.alignedSamples.length > 0) {
+          void scoreCallResponseSamples(take.alignedSamples, take.sampleRate, 0);
+        }
+      }
+    }
+  }, [
+    studioMode,
+    isPlaying,
+    backingActive,
+    callResponsePhase.phase,
+    crAutoCapture,
+    crRecording,
+    calibratedLatencyMs,
+    scoreCallResponseSamples,
+  ]);
+
+  const handleToggleCallResponseLoop = () => {
+    if (isPlaying && backingActive) {
+      setPlaying(false);
+      setBackingActive(false);
+      return;
+    }
+    const currentSpeed = useTransportStore.getState().speed;
+    loadTrack({
+      songId: null,
+      title: `Call & Response · ${activeProgression.name}`,
+      meta: `${tempoBpm} BPM · Call B1–${callResponsePlan.callBars} / Resp B${callResponsePlan.callBars + 1}–${callResponsePlan.totalBars}`,
+      duration: Math.max(2, callResponsePlan.totalDurationSec),
+      bpm: tempoBpm,
+      hasLoadedAudio: false,
+    });
+    setSpeed(currentSpeed);
+    setLoopBounds(0, Math.max(2, callResponsePlan.totalDurationSec));
+    setLoopEnabled(true);
+    setBackingMix((prev) => ({
+      ...prev,
+      guitar: { ...prev.guitar, muted: false },
+    }));
+    setBackingActive(true);
+    void ensureStudioAudioContextRunning();
+    setPlaying(true);
+  };
+
+  const handleToggleCallResponseLiveRecord = async () => {
+    const di = getDryDiInputManager();
+    if (crRecording) {
+      setCrRecording(false);
+      const take = di.stopTakeRecording(calibratedLatencyMs);
+      if (take.alignedSamples.length === 0) {
+        setCrError("No dry-DI samples captured.");
+        return;
+      }
+      await scoreCallResponseSamples(take.alignedSamples, take.sampleRate, 0);
+      return;
+    }
+
+    setCrError(null);
+    if (!di.isArmed()) {
+      try {
+        await di.armInput({
+          noiseGateDb,
+          latencyCompensationMs: calibratedLatencyMs,
+        });
+      } catch {
+        setCrError(
+          "Dry-DI input unavailable. Upload a WAV or click Verify Guide-Tone Response.",
+        );
+        return;
+      }
+    }
+    di.startTakeRecording(0);
+    setCrRecording(true);
+  };
+
+  const handleUploadCallResponseWav = async (
+    e: ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const decoded = decodeWavPcm(bytes);
+      const mono = decoded.channels[0];
+      if (!mono || mono.length === 0) {
+        throw new Error("WAV file contains no audio samples");
+      }
+      await scoreCallResponseSamples(mono, decoded.sampleRate, 0);
+    } catch (err) {
+      setCrError(err instanceof Error ? err.message : "Could not decode WAV");
+    }
+  };
+
+  const handleSimulateCallResponse = async (
+    profile: "guide_tones" | "roots_only" | "off_grid_outside",
+  ) => {
+    const synth = synthesizeCallResponseDiTake(callResponsePlan, {
+      profile,
+      speedPercent: speed,
+    });
+    await scoreCallResponseSamples(synth.samples, synth.sampleRate, 0);
+  };
+
+  // =========================================================================
+  // M10 LOV-282: Ear Training Handlers (50/75/100%, Peek, Reveal, DI Check)
+  // =========================================================================
+
+  const handleSelectEarSpeed = (preset: EarSpeedPreset) => {
+    setEarSpeed(preset);
+    setSpeed(preset);
+  };
+
+  const handleEarPeekStart = () => {
+    if (earRevealed || earPeeking) return;
+    setEarPeeking(true);
+    setEarPeeksUsed((n) => n + 1);
+  };
+
+  const handleEarPeekEnd = () => {
+    setEarPeeking(false);
+  };
+
+  const handleToggleEarPlayPhrase = () => {
+    if (isPlaying && backingActive) {
+      setPlaying(false);
+      setBackingActive(false);
+      return;
+    }
+    setSpeed(earSpeed);
+    setBackingMix((prev) => ({
+      ...prev,
+      guitar: { ...prev.guitar, muted: false },
+    }));
+    syncTransportForBacking(activeProgression, tempoBpm, true);
+  };
+
+  const handleNextMysteryEarPhrase = () => {
+    setEarPeeking(false);
+    setEarRevealed(false);
+    setEarPeeksUsed(0);
+    setEarEval(null);
+    setEarSavedReview(null);
+    setEarError(null);
+    handleGenerateFreshPhrase();
+  };
+
+  const scoreEarSamples = useCallback(
+    async (
+      samples: Float32Array,
+      sampleRate: number,
+      overrideLatencyMs?: number,
+    ) => {
+      setEarBusy(true);
+      setEarError(null);
+      const latencyToApply = overrideLatencyMs ?? calibratedLatencyMs;
+
+      try {
+        const analyzed = await analyzeDiTakeInWorker(samples, {
+          sampleRate,
+          noiseGateDb,
+          latencyCompensationMs: latencyToApply,
+        });
+
+        const attemptId = `attempt-ear-${Date.now()}`;
+        const evalResult = evaluateEarTrainingTake({
+          attemptId,
+          phrase: activePhrase,
+          speedPercent: earSpeed,
+          analysis: analyzed.result,
+          peeksUsed: earPeeksUsed,
+          revealedBeforeAttempt: earRevealed,
+          startingNoteHintUsed: earStartingNoteOnly,
+          existingReviewItem: earSavedReview,
+          deviceInputLatencyMs: latencyToApply,
+        });
+
+        setEarEval(evalResult);
+        setEarHistory((prev) => [
+          {
+            matchPercent: evalResult.noteMatchPercent,
+            blindSolve: evalResult.blindSolve,
+          },
+          ...prev,
+        ]);
+
+        // Ensure phrase exists in SQLite
+        if (!savedPhraseIds.has(activePhrase.id)) {
+          await persistPhraseToSqlite(
+            activePhrase,
+            favoriteIds.has(activePhrase.id),
+          );
+        }
+
+        // Persist Ear-Training drill attempt + auto ReviewItem scheduling in SQLite
+        const drillId = `drill-ear-${activePhrase.id}`;
+        const attemptRes = await fetch("/api/attempts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: attemptId,
+            target_type: "drill",
+            target_id: drillId,
+            tempo: activePhrase.tempoBpm,
+            speed: earSpeed / 100,
+            drill: {
+              id: drillId,
+              type: "ear",
+              settings_json: {
+                phraseId: activePhrase.id,
+                progressionId: activeProgression.id,
+                style,
+                speedPercent: earSpeed,
+                noteMatchPercent: evalResult.noteMatchPercent,
+                contourAccuracyPercent: evalResult.contourAccuracyPercent,
+                blindSolve: evalResult.blindSolve,
+                peeksUsed: evalResult.peeksUsed,
+                startingNoteHintUsed: evalResult.startingNoteHintUsed,
+              },
+            },
+            score: {
+              pitch_accuracy: evalResult.noteMatchPercent,
+              bend_accuracy: evalResult.scoring.score.bend_accuracy,
+              vibrato_score: evalResult.scoring.score.vibrato_score,
+              timing_offset_ms: evalResult.scoring.score.timing_offset_ms,
+              timing_sd_ms: evalResult.scoring.score.timing_sd_ms,
+              legato_evenness: evalResult.scoring.score.legato_evenness,
+              chord_tone_targeting: evalResult.scoring.score.chord_tone_targeting,
+              overall: evalResult.reviewProjection.item.last_score ?? evalResult.noteMatchPercent,
+            },
+            note_results: evalResult.scoring.noteResults.map((nr) => ({
+              id: nr.id,
+              expected_note_id: nr.expected_note_id,
+              detected_pitch: nr.detected_pitch,
+              cents_error: nr.cents_error,
+              onset_offset_ms: nr.onset_offset_ms,
+              detected: nr.detected,
+              confidence: nr.confidence,
+            })),
+          }),
+        });
+        if (attemptRes.ok) {
+          const data = (await attemptRes.json()) as {
+            reviewItem?: ReviewItem | null;
+          };
+          if (data.reviewItem) {
+            setEarSavedReview(data.reviewItem);
+          }
+        }
+      } catch (err) {
+        setEarError(
+          err instanceof Error
+            ? err.message
+            : "Failed to score ear-training DI answer",
+        );
+      } finally {
+        setEarBusy(false);
+      }
+    },
+    [
+      calibratedLatencyMs,
+      noiseGateDb,
+      activePhrase,
+      earSpeed,
+      earPeeksUsed,
+      earRevealed,
+      earStartingNoteOnly,
+      earSavedReview,
+      savedPhraseIds,
+      persistPhraseToSqlite,
+      favoriteIds,
+      activeProgression.id,
+      style,
+    ],
+  );
+
+  const handleToggleEarRecordAnswer = async () => {
+    const di = getDryDiInputManager();
+    if (earRecording) {
+      setEarRecording(false);
+      const take = di.stopTakeRecording(calibratedLatencyMs);
+      if (take.alignedSamples.length === 0) {
+        setEarError("No dry-DI samples captured.");
+        return;
+      }
+      await scoreEarSamples(take.alignedSamples, take.sampleRate, 0);
+      return;
+    }
+
+    setEarError(null);
+    if (!di.isArmed()) {
+      try {
+        await di.armInput({
+          noiseGateDb,
+          latencyCompensationMs: calibratedLatencyMs,
+        });
+      } catch {
+        setEarError(
+          "Dry-DI input unavailable. Upload a WAV or use Verify Exact DI Answer.",
+        );
+        return;
+      }
+    }
+    di.startTakeRecording(0);
+    setEarRecording(true);
+  };
+
+  const handleUploadEarWav = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const decoded = decodeWavPcm(bytes);
+      const mono = decoded.channels[0];
+      if (!mono || mono.length === 0) {
+        throw new Error("WAV file contains no audio samples");
+      }
+      await scoreEarSamples(mono, decoded.sampleRate, 0);
+    } catch (err) {
+      setEarError(err instanceof Error ? err.message : "Could not decode WAV");
+    }
+  };
+
+  const handleSimulateEarAnswer = async (quality: "clean" | "partial") => {
+    const synth = synthesizePhraseDiTake(activePhrase, {
+      speedPercent: earSpeed,
+      quality,
+    });
+    await scoreEarSamples(synth.samples, synth.sampleRate, 0);
+  };
+
+  const earSessionStats = useMemo(() => {
+    const attempts = earHistory.length;
+    const blindSolves = earHistory.filter((h) => h.blindSolve).length;
+    const averageMatchPercent =
+      attempts > 0
+        ? Number(
+            (
+              earHistory.reduce((acc, h) => acc + h.matchPercent, 0) / attempts
+            ).toFixed(1),
+          )
+        : null;
+    return { attempts, blindSolves, averageMatchPercent };
+  }, [earHistory]);
+
+  const favoriteHistoryPhrases = useMemo(
+    () => historyPhrases.filter((p) => p.favorite),
+    [historyPhrases],
+  );
+
   const visibleHistory = useMemo(
     () =>
       historyFilter === "favorites"
@@ -839,6 +1931,53 @@ export function ImprovTrainerStudio() {
   );
 
   const isActiveFavorite = favoriteIds.has(activePhrase.id);
+
+  // Derived fretboard title/subtitle & notation visibility across all 4 studio modes
+  const fretboardTitle =
+    studioMode === "call-response"
+      ? `Call & Response Neck: ${callResponsePhase.activeChordSpan.symbol} (${callResponsePhase.phase === "response" ? "Response — Blue IN & Green Targets" : "Call Audition"})`
+      : studioMode === "ear" && earVisibility.isBlind
+        ? earVisibility.showStartingNoteOnly
+          ? "Ear Training Neck — Starting Note Hint Only"
+          : "Ear Training Neck — Blind Mode (Heatmap Hidden)"
+        : studioMode === "training" && trainingState.visualFadeStage === "hidden"
+          ? "Training Mode Neck — Hidden Stage (Play from Memory)"
+          : studioMode === "training" &&
+              trainingState.visualFadeStage === "chords_only"
+            ? `Training Mode Neck — Chords Only (${activeChordSpan.symbol})`
+            : `Chord-Tone Heatmap: ${activeChordSpan.symbol} (${heatmapResult.scaleName})`;
+
+  const fretboardSubtitle =
+    studioMode === "call-response"
+      ? callResponseHeatmap.tip
+      : studioMode === "ear" && earVisibility.isBlind
+        ? earVisibility.showStartingNoteOnly
+          ? "Only the starting note position is revealed. Use Hold to Peek or Reveal Answer to check the full line."
+          : "All visual hints are hidden. Listen at 50/75/100% speed and play back via dry DI."
+        : studioMode === "training" && trainingState.visualFadeStage === "hidden"
+          ? "Play the locked phrase purely from muscle memory — heatmap and tab are hidden."
+          : studioMode === "training" &&
+              trainingState.visualFadeStage === "chords_only"
+            ? "Chord roots, 3rds/7ths, and tensions only — phrase markers and tab are faded out."
+            : heatmapResult.chordTip;
+
+  const showNotationPlayer =
+    (studioMode === "explore" ||
+      studioMode === "call-response" ||
+      (studioMode === "training" &&
+        trainingState.visualFadeStage === "full_guide") ||
+      (studioMode === "ear" && earVisibility.showStaffAndTab));
+
+  const showCoachingTipsSection =
+    studioMode === "explore" ||
+    studioMode === "call-response" ||
+    (studioMode === "training" &&
+      trainingState.visualFadeStage === "full_guide") ||
+    (studioMode === "ear" && earVisibility.showCoachingTips);
+
+  const hideChordTimelineVisualHints =
+    (studioMode === "ear" && earVisibility.isBlind) ||
+    (studioMode === "training" && trainingState.visualFadeStage === "hidden");
 
   return (
     <div data-testid="improv-trainer-studio" className="flex flex-col gap-5">
@@ -937,6 +2076,141 @@ export function ImprovTrainerStudio() {
           </button>
         </div>
       </header>
+
+      {/* M10 Studio Mode Switcher: Explore | Training Mode | Call & Response | Ear Training */}
+      <nav
+        aria-label="Improv practice modes"
+        role="tablist"
+        data-testid="improv-mode-tablist"
+        className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4"
+      >
+        {IMPROV_MODE_TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = studioMode === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-testid={`improv-mode-tab-${tab.id}`}
+              onClick={() => handleSelectStudioMode(tab.id)}
+              className="flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left transition-colors"
+              style={{
+                backgroundColor: active
+                  ? "var(--studio-surface-hover)"
+                  : "var(--studio-surface)",
+                border: `1px solid ${
+                  active ? "var(--studio-primary)" : "var(--studio-border)"
+                }`,
+                color: active ? "var(--studio-ink)" : "var(--studio-ink-secondary)",
+              }}
+            >
+              <span className="flex items-center gap-2 text-xs font-semibold">
+                <Icon
+                  aria-hidden="true"
+                  className="h-4 w-4 shrink-0"
+                  style={{
+                    color: active
+                      ? "var(--studio-primary-text)"
+                      : "var(--studio-ink-muted)",
+                  }}
+                />
+                <span>{tab.label}</span>
+              </span>
+              <span
+                className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  color: active
+                    ? "var(--studio-primary-text)"
+                    : "var(--studio-ink-muted)",
+                }}
+              >
+                {tab.badge}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* M10 Active Training Mode Panels (LOV-280, LOV-281, LOV-282) */}
+      {studioMode === "training" ? (
+        <TrainingModePanel
+          activePhrase={activePhrase}
+          lockedPhrase={lockedPhrase}
+          trainingState={trainingState}
+          latestEvaluation={trainingEval}
+          favoritePhrases={favoriteHistoryPhrases}
+          isRecordingLive={trainingRecording}
+          isBusy={trainingBusy}
+          lastSavedAttemptId={trainingSavedId}
+          errorMessage={trainingError}
+          onLockCurrentPhrase={handleLockCurrentPhrase}
+          onUnlockPhrase={handleUnlockPhrase}
+          onLockFavoritePhrase={handleLockFavoritePhrase}
+          onUpdateConfig={handleUpdateTrainingConfig}
+          onSelectFadeStage={handleSelectTrainingFadeStage}
+          onResetSession={handleResetTrainingSession}
+          onToggleLiveRecord={() => void handleToggleTrainingLiveRecord()}
+          onUploadWav={(e) => void handleUploadTrainingWav(e)}
+          onSimulateTake={(q) => void handleSimulateTrainingTake(q)}
+        />
+      ) : null}
+
+      {studioMode === "call-response" ? (
+        <CallResponsePanel
+          plan={callResponsePlan}
+          phaseSnapshot={callResponsePhase}
+          isLoopPlaying={isPlaying && backingActive}
+          isRecordingResponse={crRecording}
+          autoCaptureDi={crAutoCapture}
+          isBusy={crBusy}
+          latestEvaluation={crEval}
+          cycleCount={crCycleCount}
+          lastSavedAttemptId={crSavedId}
+          errorMessage={crError}
+          onToggleLoopPlay={handleToggleCallResponseLoop}
+          onToggleAutoCapture={() => setCrAutoCapture((v) => !v)}
+          onToggleLiveRecordResponse={() =>
+            void handleToggleCallResponseLiveRecord()
+          }
+          onUploadResponseWav={(e) => void handleUploadCallResponseWav(e)}
+          onSimulateResponse={(p) => void handleSimulateCallResponse(p)}
+        />
+      ) : null}
+
+      {studioMode === "ear" ? (
+        <EarTrainingPanel
+          phrase={activePhrase}
+          speedPercent={earSpeed}
+          startingNoteOnly={earStartingNoteOnly}
+          isPeeking={earPeeking}
+          isRevealed={earRevealed}
+          visibility={earVisibility}
+          isPlayingPhrase={isPlaying && backingActive}
+          isRecordingAnswer={earRecording}
+          isBusy={earBusy}
+          peeksUsed={earPeeksUsed}
+          sessionStats={earSessionStats}
+          latestEvaluation={earEval}
+          savedReviewItem={earSavedReview}
+          errorMessage={earError}
+          onSelectSpeed={handleSelectEarSpeed}
+          onToggleStartingNoteOnly={() => setEarStartingNoteOnly((v) => !v)}
+          onPeekStart={handleEarPeekStart}
+          onPeekEnd={handleEarPeekEnd}
+          onToggleReveal={() => {
+            setEarPeeking(false);
+            setEarRevealed((v) => !v);
+          }}
+          onTogglePlayPhrase={handleToggleEarPlayPhrase}
+          onToggleRecordAnswer={() => void handleToggleEarRecordAnswer()}
+          onUploadAnswerWav={(e) => void handleUploadEarWav(e)}
+          onSimulateAnswer={(q) => void handleSimulateEarAnswer(q)}
+          onNextMysteryPhrase={handleNextMysteryEarPhrase}
+        />
+      ) : null}
 
       {/* 1. Progression Library & Bar/Chord Grid Editor (LOV-272) */}
       <ProgressionEditorPanel
@@ -1178,7 +2452,8 @@ export function ImprovTrainerStudio() {
         onChangeChannelVolume={handleChangeChannelVolume}
       />
 
-      {/* 4. Interactive Chord Timeline Bar Strip (click any chord to jump & update heatmap) */}
+      {/* 4. Interactive Chord Timeline Bar Strip (hidden while blind in Ear Mode / Hidden stage) */}
+      {!hideChordTimelineVisualHints ? (
       <section
         data-testid="chord-timeline-strip"
         className="flex flex-col gap-2 rounded-xl p-3.5"
@@ -1279,19 +2554,21 @@ export function ImprovTrainerStudio() {
           })}
         </div>
       </section>
+      ) : null}
 
-      {/* 5. Dynamic Chord-Tone Fretboard Heatmap + Live Phrase Notes (LOV-274) */}
+      {/* 5. Dynamic Chord-Tone Fretboard Heatmap + Live Phrase Notes (LOV-274 + M10) */}
       <Fretboard
-        title={`Chord-Tone Heatmap: ${activeChordSpan.symbol} (${heatmapResult.scaleName})`}
-        subtitle={heatmapResult.chordTip}
+        title={fretboardTitle}
+        subtitle={fretboardSubtitle}
         tuning={STANDARD_GUITAR_TUNING}
         capo={0}
         startFret={0}
         endFret={24}
         heatmapLayer={fretboardHeatmapCells}
-        hotZoneRange={heatmapResult.hotZoneRange}
+        hotZoneRange={fretboardHotZoneRange}
         activeNotes={activeFretMarkers}
         upcomingNotes={upcomingFretMarkers}
+        noteErrorOverlay={fretboardErrorMarkers}
         livePitchOverlay={{
           midiFloat: liveMidiFloat,
           noteName: livePitchNoteName,
@@ -1302,6 +2579,7 @@ export function ImprovTrainerStudio() {
       />
 
       {/* 6. Contextual Coaching Tips */}
+      {showCoachingTipsSection ? (
       <section
         data-testid="improv-coaching-tips"
         className="flex flex-col gap-1.5 rounded-xl p-3.5"
@@ -1319,20 +2597,61 @@ export function ImprovTrainerStudio() {
           <span>Contextual Coaching Tips</span>
         </div>
         <ul className="m-0 flex flex-col gap-1 pl-4 text-xs" style={{ color: "var(--studio-ink-secondary)" }}>
-          {activePhrase.coachingTips.map((tip, idx) => (
+          {displayPhrase.coachingTips.map((tip, idx) => (
             <li key={`tip-${idx}`}>{tip}</li>
           ))}
         </ul>
       </section>
+      ) : null}
 
-      {/* 7. Synced Staff + Tab Phrase Renderer (`alphaTab`) */}
-      <AlphaTabPlayer
-        lesson={activePhrase.lessonDocument}
-        onSelectBar={(barNum) => {
-          const span = timeline.spans.find((s) => s.barNumber === barNum);
-          if (span) setSelectedChordSpanIdx(span.index);
-        }}
-      />
+      {/* 7. Synced Staff + Tab Phrase Renderer (`alphaTab`) — strictly hidden in Chords-Only/Hidden/Blind Ear modes */}
+      {showNotationPlayer ? (
+        <AlphaTabPlayer
+          lesson={displayPhrase.lessonDocument}
+          onSelectBar={(barNum) => {
+            const span = timeline.spans.find((s) => s.barNumber === barNum);
+            if (span) setSelectedChordSpanIdx(span.index);
+          }}
+        />
+      ) : (
+        <section
+          data-testid={
+            studioMode === "ear"
+              ? "ear-hidden-notation-card"
+              : trainingState.visualFadeStage === "chords_only"
+                ? "training-chords-only-placeholder"
+                : "training-hidden-memory-placeholder"
+          }
+          className="flex flex-col items-center justify-center gap-2 rounded-xl px-6 py-8 text-center"
+          style={{
+            backgroundColor: "var(--studio-surface)",
+            border: "1px dashed var(--studio-border-strong)",
+          }}
+        >
+          <EyeOff
+            aria-hidden="true"
+            className="h-6 w-6"
+            style={{ color: "var(--studio-warning)" }}
+          />
+          <h3 className="m-0 text-sm font-semibold">
+            {studioMode === "ear"
+              ? "Staff & Tab Hidden (Ear-Training Blind Mode)"
+              : trainingState.visualFadeStage === "chords_only"
+                ? "Staff & Tab Faded (Chords-Only Stage)"
+                : "All Visual Guides Hidden (Play from Memory)"}
+          </h3>
+          <p
+            className="m-0 max-w-[54ch] text-xs"
+            style={{ color: "var(--studio-ink-secondary)" }}
+          >
+            {studioMode === "ear"
+              ? "Listen to the target phrase at 50%, 75%, or 100% speed and play your transcription via dry DI. Use Hold to Peek or Reveal Answer above whenever you want to inspect the notation."
+              : trainingState.visualFadeStage === "chords_only"
+                ? "Follow the chord roots, 3rds/7ths, and extensions on the fretboard above to internalize the harmonic landmarks without reading tab."
+                : "Complete clean DI takes from memory to lock in your tempo ceiling."}
+          </p>
+        </section>
+      )}
 
       {/* 8. Phrase Favorites & History Drawer */}
       {historyOpen ? (
