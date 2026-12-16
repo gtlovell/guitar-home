@@ -20,3 +20,4 @@ export * from "./theory";
 export * from "./improv";
 export * from "./analytics";
 export * from "./review";
+export * from "./ai";

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { ENTITY_TABLE_NAMES } from "@/core";
 import { getServerStorage } from "@/server/storage/sqlite-adapter";
 import { getConfiguredMlWorkerUrl } from "@/server/storage/assets";
+import { getAIProviderSettings } from "@/server/ai/service";
 
 export const dynamic = "force-dynamic";
 
@@ -44,9 +45,10 @@ async function checkMlWorker(workerUrl: string): Promise<{
 export async function GET() {
   const workerUrl = await getConfiguredMlWorkerUrl();
 
-  const [storage, mlWorker] = await Promise.all([
+  const [storage, mlWorker, aiSettings] = await Promise.all([
     getServerStorage(),
     checkMlWorker(workerUrl),
+    getAIProviderSettings(),
   ]);
 
   const tableRows = storage.adapter.query<{ name: string }>(
@@ -63,7 +65,8 @@ export async function GET() {
     mlWorker,
     aiPolicy: {
       allowedProviders: ["openai", "gemini", "xai", "local"],
-      defaultProvider: process.env.AI_DEFAULT_PROVIDER || "gemini",
+      defaultProvider: aiSettings.provider,
+      defaultModel: aiSettings.model,
     },
   });
 }

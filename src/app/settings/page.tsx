@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import type { DeviceProfile } from "@/core";
 import { LiveTuner } from "@/components/studio/LiveTuner";
+import { AIProvidersAndUsagePanel } from "@/components/settings/AIProvidersAndUsagePanel";
 import { isOpfsAvailable } from "@/lib/storage/opfs-asset-store";
 import {
   ensureStudioAudioContextRunning,
@@ -1315,6 +1316,12 @@ export default function AudioAndSettingsPage() {
           ) : null}
         </section>
       </div>
+
+      {/* M9: Swappable AI Providers (OpenAI, Gemini, xAI, Local) & AIUsage Cost Tracker */}
+      <AIProvidersAndUsagePanel
+        onStatusMessage={(msg) => setStatusMessage(msg)}
+        onErrorMessage={(msg) => setErrorMessage(msg)}
+      />
 
       {/* Bottom Row: Saved DeviceProfiles (SQLite) + System Diagnostics */}
       <div className="grid gap-5 lg:grid-cols-2">

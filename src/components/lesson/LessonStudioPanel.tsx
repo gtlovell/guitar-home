@@ -2,16 +2,20 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
   ClipboardCheck,
+  Coins,
   Plus,
   Redo2,
   Repeat,
   RotateCcw,
+  Sparkles,
   Trash2,
   Undo2,
+  Wand2,
 } from "lucide-react";
 import {
   GUITAR_TUNING_PRESETS,
@@ -25,6 +29,7 @@ import {
   deleteLessonNote,
   deleteLessonSection,
   findAdjacentStringSamePitch,
+  formatUsdCost,
   getLessonPlaybackSnapshot,
   getTotalLessonBars,
   isNoteUncertain,
@@ -42,6 +47,7 @@ import {
   updateLessonNote,
   updateLessonSection,
   updateLessonTuningAndCapo,
+  type AILessonUsageBreakdown,
   type Attempt,
   type AttemptScoringSummary,
   type FingeringSource,
@@ -63,6 +69,8 @@ import { TakeSummaryCard } from "@/components/drills/TakeSummaryCard";
 import { analyzeDiTakeInWorker } from "@/lib/audio/take-analyzer-client";
 import { AlphaTabPlayer } from "./AlphaTabPlayer";
 import { LocalTranscriptionPanel } from "./LocalTranscriptionPanel";
+import { MultimodalAILessonPanel } from "./MultimodalAILessonPanel";
+import { ProposeFixDialog } from "./ProposeFixDialog";
 import {
   formatPreciseTimecode,
   useTransportStore,
@@ -154,6 +162,16 @@ export function LessonStudioPanel({
     string | null
   >(null);
 
+  // M9: Per-lesson AIUsage cost tracking + Propose Fix dialog state
+  const [lessonAIUsage, setLessonAIUsage] =
+    useState<AILessonUsageBreakdown | null>(null);
+  const [proposeFixOpen, setProposeFixOpen] = useState<boolean>(false);
+  const [proposeFixRange, setProposeFixRange] = useState<{
+    startBar: number;
+    endBar: number;
+    hint?: string;
+  }>({ startBar: 1, endBar: 2 });
+
   // New section / cue inline form states
   const [newSectionName, setNewSectionName] = useState("");
   const [newSectionStart, setNewSectionStart] = useState("0");
@@ -222,6 +240,43 @@ export function LessonStudioPanel({
     void fetchLessons(activeLessonId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSong?.id]);
+
+  // Fetch per-lesson AIUsage cost summary for the active lesson header badge
+  const refreshLessonAIUsage = useCallback(async (lessonId: string | null) => {
+    if (!lessonId) {
+      setLessonAIUsage(null);
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/ai-usage?lessonId=${encodeURIComponent(lessonId)}`,
+        { cache: "no-store" },
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        lessonUsage: AILessonUsageBreakdown | null;
+      };
+      setLessonAIUsage(data.lessonUsage);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLessonAIUsage(lesson?.id ?? null);
+  }, [lesson?.id, refreshLessonAIUsage]);
+
+  const openProposeFixForBars = useCallback(
+    (startBar: number, endBar: number, hint?: string) => {
+      setProposeFixRange({
+        startBar: Math.max(1, startBar),
+        endBar: Math.max(startBar, endBar),
+        hint,
+      });
+      setProposeFixOpen(true);
+    },
+    [],
+  );
 
   // Persist lesson + undo/redo history immediately to SQLite
   const persistLessonState = useCallback(
@@ -760,6 +815,14 @@ export function LessonStudioPanel({
   }
 
   const totalBars = getTotalLessonBars(lesson);
+  const beatsPerBar = lesson.tempoMap.timeSignature[0] || 4;
+  const uncertainNotes = lesson.notes.filter((n) => n.confidence < 0.7);
+  const firstUncertainBar =
+    uncertainNotes.length > 0
+      ? Math.max(1, Math.floor(uncertainNotes[0]!.startBeat / beatsPerBar) + 1)
+      : 1;
+  const displayedLessonCostUsd =
+    lessonAIUsage?.costUsd ?? lesson.costEstimateUsd ?? 0;
 
   return (
     <div
@@ -973,6 +1036,30 @@ export function LessonStudioPanel({
 
             <button
               type="button"
+              data-testid="open-propose-fix-btn"
+              onClick={() =>
+                openProposeFixForBars(
+                  uncertainNotes.length > 0
+                    ? firstUncertainBar
+                    : playbackSnapshot?.currentBar ?? 1,
+                  uncertainNotes.length > 0
+                    ? firstUncertainBar
+                    : Math.min(totalBars, (playbackSnapshot?.currentBar ?? 1) + 1),
+                )
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+              style={{
+                backgroundColor: "var(--studio-surface)",
+                border: "1px solid var(--studio-primary-text)",
+                color: "var(--studio-primary-text)",
+              }}
+            >
+              <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Propose Fix</span>
+            </button>
+
+            <button
+              type="button"
               data-testid="lesson-score-take-btn"
               disabled={scoringLessonTake || lesson.notes.length === 0}
               onClick={() => void handleRunScoredLessonPass()}
@@ -987,6 +1074,34 @@ export function LessonStudioPanel({
               <span>{scoringLessonTake ? "Scoring..." : "Score Take"}</span>
             </button>
           </div>
+
+          <span
+            data-testid="lesson-ai-cost-badge"
+            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] tabular-nums"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+              color:
+                displayedLessonCostUsd > 0 || lesson.source === "ai"
+                  ? "var(--studio-primary-text)"
+                  : "var(--studio-ink-muted)",
+            }}
+            title={
+              lessonAIUsage
+                ? `${lessonAIUsage.calls} AI call(s) logged (${lessonAIUsage.lastProvider}/${lessonAIUsage.lastModel})`
+                : lesson.modelUsed
+                  ? `Model: ${lesson.modelUsed}`
+                  : "Local lesson ($0.00 AI cost)"
+            }
+          >
+            <Coins aria-hidden="true" className="h-3 w-3" />
+            <span>
+              {lesson.source === "ai"
+                ? `AI (${lesson.modelUsed ?? "multimodal"})`
+                : "Local"}{" "}
+              · {formatUsdCost(displayedLessonCostUsd)}
+            </span>
+          </span>
 
           <span
             role="status"
@@ -1021,6 +1136,63 @@ export function LessonStudioPanel({
         activeSongTempoMap={activeSongTempoMap}
         onLessonGenerated={handleLocalLessonGenerated}
       />
+
+      {/* M9 (LOV-278): Multimodal AI Song-to-Lesson Generation with DSP Cross-Validation & Local Cache */}
+      <MultimodalAILessonPanel
+        activeSong={activeSong}
+        stems={activeSongStems}
+        takes={activeSongTakes}
+        onLessonGenerated={handleLocalLessonGenerated}
+        onUsageLogged={() => void refreshLessonAIUsage(lesson.id)}
+      />
+
+      {/* M9 (LOV-279): Uncertain notes (< 0.7) highlight banner with one-click Propose Fix shortcut */}
+      {uncertainNotes.length > 0 ? (
+        <div
+          data-testid="uncertain-notes-shortcut-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-3.5 py-2 text-xs"
+          style={{
+            backgroundColor: "oklch(0.19 0.045 78 / 0.45)",
+            border: "1px solid var(--studio-warning)",
+            color: "var(--studio-ink)",
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle
+              aria-hidden="true"
+              className="h-4 w-4 shrink-0"
+              style={{ color: "var(--studio-warning)" }}
+            />
+            <span>
+              <strong>
+                {uncertainNotes.length} uncertain note
+                {uncertainNotes.length === 1 ? "" : "s"} (&lt;70% confidence)
+              </strong>{" "}
+              detected starting in Bar {firstUncertainBar}. Review or run AI
+              Propose Fix to inspect before/after tab &amp; fretboard changes.
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="uncertain-quick-propose-fix-btn"
+            onClick={() =>
+              openProposeFixForBars(
+                firstUncertainBar,
+                firstUncertainBar,
+                `Resolve uncertain note(s) in bar ${firstUncertainBar}`,
+              )
+            }
+            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold"
+            style={{
+              backgroundColor: "var(--studio-warning)",
+              color: "#09090b",
+            }}
+          >
+            <Wand2 aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>Propose Fix (Bar {firstUncertainBar})</span>
+          </button>
+        </div>
+      ) : null}
 
       {editorError ? (
         <div
@@ -1267,27 +1439,49 @@ export function LessonStudioPanel({
                 </div>
 
                 {isNoteUncertain(selectedNote) ? (
-                  <button
-                    type="button"
-                    data-testid="inspector-confirm-confidence"
-                    onClick={() =>
-                      commitEdit(
-                        updateLessonNote(lesson, selectedNote.id, {
-                          confidence: 1,
-                          fingeringSource: "visible",
-                        }),
-                      )
-                    }
-                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium"
-                    style={{
-                      backgroundColor: "var(--studio-surface)",
-                      border: "1px solid var(--studio-success)",
-                      color: "var(--studio-success)",
-                    }}
-                  >
-                    <CheckCircle2 aria-hidden="true" className="h-3 w-3" />
-                    <span>Mark Verified</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="inspector-propose-fix-btn"
+                      onClick={() => {
+                        const noteBar = Math.max(
+                          1,
+                          Math.floor(selectedNote.startBeat / beatsPerBar) + 1,
+                        );
+                        openProposeFixForBars(noteBar, noteBar);
+                      }}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        backgroundColor: "var(--studio-surface)",
+                        border: "1px solid var(--studio-warning)",
+                        color: "var(--studio-warning)",
+                      }}
+                    >
+                      <Sparkles aria-hidden="true" className="h-3 w-3" />
+                      <span>Propose Fix</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="inspector-confirm-confidence"
+                      onClick={() =>
+                        commitEdit(
+                          updateLessonNote(lesson, selectedNote.id, {
+                            confidence: 1,
+                            fingeringSource: "visible",
+                          }),
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        backgroundColor: "var(--studio-surface)",
+                        border: "1px solid var(--studio-success)",
+                        color: "var(--studio-success)",
+                      }}
+                    >
+                      <CheckCircle2 aria-hidden="true" className="h-3 w-3" />
+                      <span>Mark Verified</span>
+                    </button>
+                  </div>
                 ) : null}
               </div>
 
@@ -1865,8 +2059,34 @@ export function LessonStudioPanel({
                             : "var(--studio-success)",
                         }}
                       >
-                        {uncertain ? "? " : ""}
-                        {Math.round(note.confidence * 100)}%
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <span>
+                            {uncertain ? "? " : ""}
+                            {Math.round(note.confidence * 100)}%
+                          </span>
+                          {note.confidence < 0.7 ? (
+                            <button
+                              type="button"
+                              data-testid={`row-propose-fix-${note.id}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const noteBar = Math.max(
+                                  1,
+                                  Math.floor(note.startBeat / beatsPerBar) + 1,
+                                );
+                                openProposeFixForBars(noteBar, noteBar);
+                              }}
+                              className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                              style={{
+                                backgroundColor: "var(--studio-rail)",
+                                border: "1px solid var(--studio-warning)",
+                                color: "var(--studio-warning)",
+                              }}
+                            >
+                              Fix
+                            </button>
+                          ) : null}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -2237,6 +2457,20 @@ export function LessonStudioPanel({
           </form>
         </section>
       </div>
+      {/* M9 (LOV-279): AI Propose Fix Before/After Diff & Audition Dialog */}
+      <ProposeFixDialog
+        open={proposeFixOpen}
+        lesson={lesson}
+        initialStartBar={proposeFixRange.startBar}
+        initialEndBar={proposeFixRange.endBar}
+        initialHint={proposeFixRange.hint}
+        onClose={() => setProposeFixOpen(false)}
+        onAcceptFix={(updatedLesson) => {
+          commitEdit(updatedLesson);
+          void refreshLessonAIUsage(updatedLesson.id);
+        }}
+        onUsageLogged={() => void refreshLessonAIUsage(lesson.id)}
+      />
     </div>
   );
 }
