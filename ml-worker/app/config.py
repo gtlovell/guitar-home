@@ -53,6 +53,7 @@ def detect_capabilities() -> dict[str, object]:
     has_madmom = _has_module("madmom")
     has_basic_pitch = _has_module("basic_pitch")
     has_magenta_rt = _has_module("magenta_rt")
+    has_mediapipe = _has_module("mediapipe") and _has_module("cv2")
 
     return {
         "status": "ok",
@@ -76,6 +77,10 @@ def detect_capabilities() -> dict[str, object]:
             "accompaniment": {
                 "magenta_rt": has_magenta_rt,
                 "numpy-fallback": True,
+            },
+            "video_track": {
+                "mediapipe_hands": has_mediapipe,
+                "browser-cv-fallback": True,
             },
         },
     }

@@ -7,3 +7,4 @@ export * from "./service";
 export * from "./multimodal-lesson";
 export * from "./propose-fix";
 export * from "./coach";
+export * from "./video-overlay-refinement";

@@ -308,6 +308,45 @@ export function estimateCoachCost(params: {
 }
 
 /**
+ * Pre-flight cost estimate before running optional multimodal AI refinement
+ * on a tracked practice video's fretboard/hand/chord overlays (M14 / LOV-294).
+ */
+export function estimateVideoOverlayRefinementCost(params: {
+  provider: ApprovedAIProvider;
+  model?: string | null;
+  frameCount?: number;
+  keyframeCount?: number;
+  durationSeconds?: number;
+}): AIJobCostEstimate {
+  const spec = getModelSpec(params.provider, params.model);
+  const frameCount = Math.max(1, Math.round(params.frameCount ?? 24));
+  const keyframeCount = Math.max(0, Math.min(8, Math.round(params.keyframeCount ?? 4)));
+  const durationSeconds = Math.max(0, params.durationSeconds ?? 8);
+
+  const promptTokens = 480 + Math.min(60, frameCount) * 18;
+  const visionTokens = spec.supportsVision ? keyframeCount * 258 : 0;
+  const estimatedInputTokens = promptTokens + visionTokens;
+  const estimatedOutputTokens = 320 + Math.min(40, frameCount) * 12;
+  const estimatedCostUsd = calculateAICostUsd(
+    spec.provider,
+    spec.id,
+    estimatedInputTokens,
+    estimatedOutputTokens,
+  );
+
+  return {
+    provider: spec.provider,
+    model: spec.id,
+    chunkCount: 1,
+    durationSeconds: Number(durationSeconds.toFixed(2)),
+    estimatedInputTokens,
+    estimatedOutputTokens,
+    estimatedCostUsd,
+    audioCapable: spec.supportsAudio,
+  };
+}
+
+/**
  * Formats USD cost cleanly for Settings and Lesson headers (shows 4 decimals for small sub-cent jobs).
  */
 export function formatUsdCost(usd: number): string {

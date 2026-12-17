@@ -1072,6 +1072,15 @@ export class GuitarHomeRepository {
             overlays_json: parseJson(row.overlays_json),
           }),
         ),
+    list: (): VideoRecording[] =>
+      this.db
+        .query<Row>("SELECT * FROM video_recordings ORDER BY rowid DESC")
+        .map((row) =>
+          VideoRecordingSchema.parse({
+            ...row,
+            overlays_json: parseJson(row.overlays_json),
+          }),
+        ),
     update: (input: VideoRecording): VideoRecording => {
       const v = VideoRecordingSchema.parse(input);
       this.db.run(

@@ -24,6 +24,7 @@ export interface EnrichedAttemptView extends Attempt {
   drill: Drill | null;
   targetLabel: string;
   hasRecording: boolean;
+  videoRecordingId: string | null;
   tempoCue: TempoProgressionCue;
 }
 
@@ -62,6 +63,12 @@ export function loadStudioProgressSnapshot(
   const scoresByAttemptId = new Map(
     repository.attemptScores.list().map((s) => [s.attempt_id, s]),
   );
+  const videoIdByAttemptId = new Map<string, string>();
+  for (const vid of repository.videoRecordings.list()) {
+    if (!videoIdByAttemptId.has(vid.attempt_id)) {
+      videoIdByAttemptId.set(vid.attempt_id, vid.id);
+    }
+  }
 
   const resolveLabel = (
     targetType: Attempt["target_type"],
@@ -134,6 +141,7 @@ export function loadStudioProgressSnapshot(
         drill: rec.drill ?? null,
         targetLabel: rec.targetLabel ?? rec.attempt.target_id,
         hasRecording: Boolean(rec.attempt.recording_path),
+        videoRecordingId: videoIdByAttemptId.get(rec.attempt.id) ?? null,
         tempoCue: cuesByTarget.get(key) ?? evaluateTempoProgressionCue([rec]),
       };
     },

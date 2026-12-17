@@ -22,3 +22,4 @@ export * from "./analytics";
 export * from "./review";
 export * from "./ai";
 export * from "./backing";
+export * from "./video";

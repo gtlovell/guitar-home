@@ -27,6 +27,7 @@ export const AIFeatureKindSchema = z.enum([
   "multimodal_lesson",
   "propose_fix",
   "coach",
+  "video_overlay",
   "other",
 ]);
 export type AIFeatureKind = z.infer<typeof AIFeatureKindSchema>;

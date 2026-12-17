@@ -19,6 +19,7 @@ from .config import ARTIFACTS_DIR, WORKER_VERSION, detect_capabilities
 from .jobs import job_manager
 from .stems import separate_stems
 from .transcribe import transcribe_guitar
+from .video_tracking import analyze_practice_video
 
 app = FastAPI(
     title="Guitar Home Local ML Worker",
@@ -262,6 +263,59 @@ async def create_accompaniment_job(
                 progress=100,
                 stage="Completed",
                 backend=str(result.get("backend", "numpy-accompaniment-fallback")),
+                device=str(result.get("device", "cpu")),
+                result=result,
+            )
+        except Exception as exc:  # pragma: no cover
+            job_manager.update(
+                record.job_id,
+                status="failed",
+                stage="Failed",
+                error=str(exc),
+            )
+
+    threading.Thread(target=worker, daemon=True).start()
+    return record.to_dict()
+
+
+@app.post("/jobs/video-track", status_code=202)
+async def create_video_track_job(
+    file: UploadFile = File(...),
+    target_fps: float = Form(12.0),
+) -> dict[str, object]:
+    record = job_manager.create(kind="video_track", model="mediapipe_hands")
+    job_dir = ARTIFACTS_DIR / record.job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_name = Path(file.filename or "take.webm").name
+    input_path = job_dir / f"source_{safe_name}"
+    raw_bytes = await file.read()
+    input_path.write_bytes(raw_bytes)
+
+    def worker() -> None:
+        try:
+            job_manager.update(
+                record.job_id,
+                status="running",
+                progress=5,
+                stage="Starting offline MediaPipe Hands + fretboard tracking",
+            )
+            result = analyze_practice_video(
+                input_path=input_path,
+                target_fps=target_fps,
+                on_progress=lambda pct, stage: job_manager.update(
+                    record.job_id,
+                    status="running",
+                    progress=pct,
+                    stage=stage,
+                ),
+            )
+            job_manager.update(
+                record.job_id,
+                status="completed",
+                progress=100,
+                stage="Completed",
+                backend=str(result.get("backend", "browser-cv-fallback")),
                 device=str(result.get("device", "cpu")),
                 result=result,
             )

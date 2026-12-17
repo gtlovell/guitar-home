@@ -4,6 +4,7 @@ import {
   estimateCoachCost,
   estimateMultimodalJobCost,
   estimateProposeFixCost,
+  estimateVideoOverlayRefinementCost,
   getDefaultModelForProvider,
   type ApprovedAIProvider,
 } from "@/core";
@@ -12,10 +13,12 @@ import { getAIProviderSettings, getAIProviderStatuses } from "@/server/ai/servic
 export const dynamic = "force-dynamic";
 
 interface EstimateRequestBody {
-  kind: "multimodal_lesson" | "propose_fix" | "coach";
+  kind: "multimodal_lesson" | "propose_fix" | "coach" | "video_overlay";
   durationSeconds?: number;
   maxChunkSeconds?: number;
   videoFrameCount?: number;
+  frameCount?: number;
+  keyframeCount?: number;
   noteCount?: number;
   hintLength?: number;
   metricCount?: number;
@@ -50,28 +53,36 @@ export async function POST(request: Request) {
     const durationSeconds = Math.max(0.5, Number(body.durationSeconds) || 8);
 
     const estimate =
-      body.kind === "coach"
-        ? estimateCoachCost({
+      body.kind === "video_overlay"
+        ? estimateVideoOverlayRefinementCost({
             provider,
             model,
-            metricCount: body.metricCount,
-            attemptCount: body.attemptCount,
+            frameCount: body.frameCount,
+            keyframeCount: body.keyframeCount ?? body.videoFrameCount,
+            durationSeconds,
           })
-        : body.kind === "propose_fix"
-          ? estimateProposeFixCost({
+        : body.kind === "coach"
+          ? estimateCoachCost({
               provider,
               model,
-              durationSeconds,
-              noteCount: Math.max(1, Number(body.noteCount) || 6),
-              hintLength: Math.max(0, Number(body.hintLength) || 0),
+              metricCount: body.metricCount,
+              attemptCount: body.attemptCount,
             })
-          : estimateMultimodalJobCost({
-              provider,
-              model,
-              durationSeconds,
-              maxChunkSeconds: body.maxChunkSeconds,
-              videoFrameCount: body.videoFrameCount,
-            });
+          : body.kind === "propose_fix"
+            ? estimateProposeFixCost({
+                provider,
+                model,
+                durationSeconds,
+                noteCount: Math.max(1, Number(body.noteCount) || 6),
+                hintLength: Math.max(0, Number(body.hintLength) || 0),
+              })
+            : estimateMultimodalJobCost({
+                provider,
+                model,
+                durationSeconds,
+                maxChunkSeconds: body.maxChunkSeconds,
+                videoFrameCount: body.videoFrameCount,
+              });
 
     const statusInfo =
       getAIProviderStatuses().find((p) => p.provider === provider) ?? null;

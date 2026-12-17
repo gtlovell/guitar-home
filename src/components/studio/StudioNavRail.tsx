@@ -12,6 +12,7 @@ import {
   Music2,
   SlidersHorizontal,
   Sparkles,
+  Video,
   X,
 } from "lucide-react";
 import { useState } from "react";
@@ -34,6 +35,12 @@ export const STUDIO_NAV_ROUTES: readonly NavRouteItem[] = [
   },
   { href: "/drills", label: "Drills", shortLabel: "Drills", icon: Activity },
   { href: "/improv", label: "Improv", shortLabel: "Improv", icon: Sparkles },
+  {
+    href: "/video",
+    label: "Video Practice",
+    shortLabel: "Video",
+    icon: Video,
+  },
   {
     href: "/progress",
     label: "Progress",

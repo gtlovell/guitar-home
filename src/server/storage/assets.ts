@@ -46,6 +46,33 @@ export function getMimeTypeForAudioPath(filePath: string): string {
   return EXTENSION_TO_MIME[ext] ?? "application/octet-stream";
 }
 
+const VIDEO_EXTENSION_TO_MIME: Record<string, string> = {
+  ".webm": "video/webm",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+};
+
+export function getVideoExtensionFromMime(
+  mimeType: string | null | undefined,
+  fileName?: string | null,
+): string {
+  const lower = (mimeType ?? "").toLowerCase();
+  if (lower.includes("mp4")) return ".mp4";
+  if (lower.includes("quicktime")) return ".mov";
+  if (lower.includes("webm")) return ".webm";
+  if (fileName) {
+    const ext = path.extname(fileName).toLowerCase();
+    if (ext in VIDEO_EXTENSION_TO_MIME) return ext;
+  }
+  return ".webm";
+}
+
+export function getMimeTypeForVideoPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  return VIDEO_EXTENSION_TO_MIME[ext] ?? "video/webm";
+}
+
 const ACTIVE_DEVICE_PREF_KEY = "settings/active-device-profile.json";
 const AUDIO_DETECTION_SETTINGS_KEY = "settings/audio-detection.json";
 const ML_WORKER_SETTINGS_KEY = "settings/ml-worker.json";

@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useEffect, useRef } from "react";
-import { Volume2, X } from "lucide-react";
+import Link from "next/link";
+import { Video, Volume2, X } from "lucide-react";
 import type {
   Attempt,
   AttemptScore,
@@ -17,6 +18,7 @@ export interface DrilldownAttemptItem extends Attempt {
   drill: Drill | null;
   targetLabel: string;
   hasRecording: boolean;
+  videoRecordingId?: string | null;
   tempoCue: TempoProgressionCue;
 }
 
@@ -277,13 +279,31 @@ export function AttemptDetailDialog({
                   border: "1px solid var(--studio-border)",
                 }}
               >
-                <div className="flex items-center gap-2 text-xs font-medium">
-                  <Volume2
-                    aria-hidden="true"
-                    className="h-4 w-4"
-                    style={{ color: "var(--studio-accent)" }}
-                  />
-                  <span>Recorded Dry-DI Replay</span>
+                <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                  <span className="flex items-center gap-2">
+                    <Volume2
+                      aria-hidden="true"
+                      className="h-4 w-4"
+                      style={{ color: "var(--studio-accent)" }}
+                    />
+                    <span>Recorded Dry-DI Replay</span>
+                  </span>
+                  {attempt.videoRecordingId ? (
+                    <Link
+                      href={`/video?videoId=${attempt.videoRecordingId}`}
+                      onClick={onClose}
+                      data-testid="attempt-open-video-link"
+                      className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium"
+                      style={{
+                        backgroundColor: "var(--studio-accent-soft)",
+                        border: "1px solid var(--studio-accent)",
+                        color: "var(--studio-accent)",
+                      }}
+                    >
+                      <Video aria-hidden="true" className="h-3.5 w-3.5" />
+                      <span>Review Synced Video &amp; Overlays</span>
+                    </Link>
+                  ) : null}
                 </div>
                 <audio
                   controls
@@ -295,14 +315,32 @@ export function AttemptDetailDialog({
               </div>
             ) : (
               <div
-                className="rounded-lg px-3.5 py-2.5 text-xs"
+                className="flex items-center justify-between gap-2 rounded-lg px-3.5 py-2.5 text-xs"
                 style={{
                   backgroundColor: "var(--studio-well)",
                   border: "1px solid var(--studio-border)",
                   color: "var(--studio-ink-muted)",
                 }}
               >
-                No WAV recording attached to this scored take (scored from live/fixture analysis).
+                <span>
+                  No WAV recording attached to this scored take (scored from live/fixture analysis).
+                </span>
+                {attempt.videoRecordingId ? (
+                  <Link
+                    href={`/video?videoId=${attempt.videoRecordingId}`}
+                    onClick={onClose}
+                    data-testid="attempt-open-video-link"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: "var(--studio-accent-soft)",
+                      border: "1px solid var(--studio-accent)",
+                      color: "var(--studio-accent)",
+                    }}
+                  >
+                    <Video aria-hidden="true" className="h-3.5 w-3.5" />
+                    <span>Review Synced Video</span>
+                  </Link>
+                ) : null}
               </div>
             )}
 
