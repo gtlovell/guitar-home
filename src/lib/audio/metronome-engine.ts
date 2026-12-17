@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  computeTempoMapBeatsFingerprint,
   createDefaultMetronomeConfig,
   scheduleStandaloneMetronomeWindow,
   scheduleTempoMapMetronomeWindow,
@@ -24,6 +25,8 @@ export interface MetronomeVisualTick {
   isCountIn: boolean;
   isGapMuted: boolean;
   syncedToTempoMap: boolean;
+  localBpm?: number;
+  effectiveBpm?: number;
 }
 
 type VisualTickListener = (tick: MetronomeVisualTick) => void;
@@ -213,7 +216,8 @@ export class StudioMetronomeEngine {
     let events: ScheduledClickEvent[];
 
     if (useTempoMap && anchor && this.tempoMap) {
-      const sig = `${this.tempoMap.id}:${anchor.anchorContextTimeSeconds.toFixed(4)}:${anchor.anchorInputTimeSeconds.toFixed(4)}:${anchor.speedRatio.toFixed(4)}:${anchor.loopEnabled}:${anchor.loopStartSeconds.toFixed(3)}:${anchor.loopEndSeconds.toFixed(3)}`;
+      const beatsFp = computeTempoMapBeatsFingerprint(this.tempoMap.beats_json);
+      const sig = `${this.tempoMap.id}:${beatsFp}:${anchor.anchorContextTimeSeconds.toFixed(4)}:${anchor.anchorInputTimeSeconds.toFixed(4)}:${anchor.speedRatio.toFixed(4)}:${anchor.loopEnabled}:${anchor.loopStartSeconds.toFixed(3)}:${anchor.loopEndSeconds.toFixed(3)}`;
       if (sig !== this.lastAnchorSignature) {
         this.lastAnchorSignature = sig;
         this.nextWindowStartAudio = Math.max(now, anchor.anchorContextTimeSeconds);
@@ -282,6 +286,8 @@ export class StudioMetronomeEngine {
               isCountIn: ev.isCountIn,
               isGapMuted: ev.isGapMuted,
               syncedToTempoMap: useTempoMap,
+              localBpm: ev.localBpm,
+              effectiveBpm: ev.effectiveBpm,
             });
           }
         }, delayMs);

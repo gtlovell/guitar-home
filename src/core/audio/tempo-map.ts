@@ -8,13 +8,46 @@ export interface BeatGridDetectionResult {
   backend: string;
 }
 
+export type BeatEditRippleMode = "none" | "shift_following" | "interpolate_bar";
+
+export interface TempoMapBeatEdit {
+  action: "nudge" | "set_time" | "insert" | "delete";
+  beatIndex?: number;
+  deltaSeconds?: number;
+  timeSeconds?: number;
+  ripple?: BeatEditRippleMode;
+}
+
 export interface TempoMapOverrideInput {
   bpmOverride?: number;
   timeSignature?: string;
   downbeatOffsetSeconds?: number;
   beatPhaseShift?: number;
   halfDoubleFactor?: 0.5 | 1 | 2;
+  beatEdit?: TempoMapBeatEdit;
+  editedBeats?: TempoBeat[];
   durationSeconds: number;
+}
+
+export interface TempoDriftBeatPoint {
+  index: number;
+  bar: number;
+  beat: number;
+  time: number;
+  intervalSec: number;
+  localBpm: number;
+  deltaFromMeanBpm: number;
+}
+
+export interface TempoDriftSummary {
+  minBpm: number;
+  maxBpm: number;
+  meanBpm: number;
+  medianBpm: number;
+  driftRangeBpm: number;
+  maxStepBpm: number;
+  hasTempoDrift: boolean;
+  points: TempoDriftBeatPoint[];
 }
 
 export interface BeatPositionSnapshot {
@@ -119,8 +152,317 @@ export function computeTapTempoBpm(
 }
 
 /**
+ * Computes median BPM from consecutive beat intervals, preserving non-uniform drift.
+ */
+export function estimateMedianBpmFromBeats(
+  beats: readonly TempoBeat[],
+  fallbackBpm = 120,
+): number {
+  if (beats.length < 2) {
+    return Number(clamp(fallbackBpm, 20, 360).toFixed(2));
+  }
+  const diffs: number[] = [];
+  for (let i = 1; i < beats.length; i += 1) {
+    const dt = (beats[i]?.time ?? 0) - (beats[i - 1]?.time ?? 0);
+    if (dt >= 0.16 && dt <= 3.0) {
+      diffs.push(dt);
+    }
+  }
+  if (diffs.length === 0) {
+    return Number(clamp(fallbackBpm, 20, 360).toFixed(2));
+  }
+  diffs.sort((a, b) => a - b);
+  const med = diffs[Math.floor(diffs.length / 2)] ?? 0.5;
+  return Number(clamp(60 / med, 20, 360).toFixed(2));
+}
+
+/**
+ * Analyzes instantaneous local BPM and tempo drift across `TempoMap.beats`.
+ */
+export function analyzeTempoDrift(
+  beats: readonly TempoBeat[],
+  fallbackBpm = 120,
+): TempoDriftSummary {
+  const safeFallback = Number(clamp(fallbackBpm, 20, 360).toFixed(2));
+  if (beats.length < 2) {
+    const first = beats[0];
+    return {
+      minBpm: safeFallback,
+      maxBpm: safeFallback,
+      meanBpm: safeFallback,
+      medianBpm: safeFallback,
+      driftRangeBpm: 0,
+      maxStepBpm: 0,
+      hasTempoDrift: false,
+      points: first
+        ? [
+            {
+              index: 0,
+              bar: first.bar,
+              beat: first.beat,
+              time: first.time,
+              intervalSec: Number((60 / safeFallback).toFixed(4)),
+              localBpm: safeFallback,
+              deltaFromMeanBpm: 0,
+            },
+          ]
+        : [],
+    };
+  }
+
+  const rawPoints: Array<{
+    index: number;
+    bar: number;
+    beat: number;
+    time: number;
+    intervalSec: number;
+    localBpm: number;
+  }> = [];
+
+  for (let i = 0; i < beats.length; i += 1) {
+    const cur = beats[i]!;
+    const next = beats[i + 1];
+    const prev = i > 0 ? beats[i - 1] : null;
+    const rawDt = next
+      ? next.time - cur.time
+      : prev
+        ? cur.time - prev.time
+        : 60 / safeFallback;
+    const intervalSec = clamp(rawDt, 0.16, 3.0);
+    const localBpm = Number(clamp(60 / intervalSec, 20, 360).toFixed(2));
+    rawPoints.push({
+      index: i,
+      bar: cur.bar,
+      beat: cur.beat,
+      time: cur.time,
+      intervalSec: Number(intervalSec.toFixed(4)),
+      localBpm,
+    });
+  }
+
+  const bpms = rawPoints.map((p) => p.localBpm);
+  const sortedBpms = [...bpms].sort((a, b) => a - b);
+  const minBpm = sortedBpms[0] ?? safeFallback;
+  const maxBpm = sortedBpms[sortedBpms.length - 1] ?? safeFallback;
+  const meanBpm = Number(
+    (bpms.reduce((acc, v) => acc + v, 0) / Math.max(1, bpms.length)).toFixed(2),
+  );
+  const medianBpm = sortedBpms[Math.floor(sortedBpms.length / 2)] ?? safeFallback;
+  const driftRangeBpm = Number((maxBpm - minBpm).toFixed(2));
+
+  let maxStepBpm = 0;
+  for (let i = 1; i < bpms.length; i += 1) {
+    const step = Math.abs((bpms[i] ?? 0) - (bpms[i - 1] ?? 0));
+    if (step > maxStepBpm) maxStepBpm = step;
+  }
+
+  return {
+    minBpm,
+    maxBpm,
+    meanBpm,
+    medianBpm,
+    driftRangeBpm,
+    maxStepBpm: Number(maxStepBpm.toFixed(2)),
+    hasTempoDrift: driftRangeBpm >= 0.8,
+    points: rawPoints.map((p) => ({
+      ...p,
+      deltaFromMeanBpm: Number((p.localBpm - meanBpm).toFixed(2)),
+    })),
+  };
+}
+
+function renumberBeatsChronologically(
+  times: readonly number[],
+  timeSignature: string,
+  firstBeatPhase = 0,
+): TempoBeat[] {
+  const [beatsPerBar] = parseTimeSignature(timeSignature);
+  const sorted = [...times]
+    .filter((t) => Number.isFinite(t) && t >= 0)
+    .sort((a, b) => a - b);
+
+  if (sorted.length === 0) {
+    return [{ time: 0, bar: 1, beat: 1 }];
+  }
+
+  const normalizedPhase =
+    ((Math.trunc(firstBeatPhase) % beatsPerBar) + beatsPerBar) % beatsPerBar;
+  const beats: TempoBeat[] = [];
+  let bar = 1;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const beatNum = ((i + normalizedPhase) % beatsPerBar) + 1;
+    if (i > 0 && beatNum === 1) {
+      bar += 1;
+    }
+    beats.push({
+      time: Number((sorted[i] ?? 0).toFixed(4)),
+      bar,
+      beat: beatNum,
+    });
+  }
+  return beats;
+}
+
+const MIN_BEAT_GAP_SECONDS = 0.12;
+
+/**
+ * Directly edits a single beat marker's timestamp on `TempoMap.beats` while preserving
+ * strict chronological monotonicity. Optionally ripples following beats or interpolates
+ * within the surrounding bar.
+ */
+export function setBeatMarkerTime(
+  beats: readonly TempoBeat[],
+  beatIndex: number,
+  newTimeSeconds: number,
+  options: {
+    ripple?: BeatEditRippleMode;
+    durationSeconds?: number;
+  } = {},
+): TempoBeat[] {
+  if (beats.length === 0 || beatIndex < 0 || beatIndex >= beats.length) {
+    return [...beats];
+  }
+
+  const ripple = options.ripple ?? "none";
+  const maxDur =
+    options.durationSeconds !== undefined && options.durationSeconds > 0
+      ? options.durationSeconds
+      : Infinity;
+  const next = beats.map((b) => ({ ...b }));
+  const target = next[beatIndex]!;
+  const prev = beatIndex > 0 ? next[beatIndex - 1] : null;
+  const after = beatIndex + 1 < next.length ? next[beatIndex + 1] : null;
+
+  const minAllowed = prev ? prev.time + MIN_BEAT_GAP_SECONDS : 0;
+
+  if (ripple === "shift_following") {
+    const clampedTarget = clamp(newTimeSeconds, minAllowed, maxDur);
+    const actualDelta = clampedTarget - target.time;
+    for (let i = beatIndex; i < next.length; i += 1) {
+      const shifted = Math.max(0, (next[i]?.time ?? 0) + actualDelta);
+      next[i]!.time = Number(Math.min(maxDur, shifted).toFixed(4));
+    }
+    // Enforce monotonicity if clamped against maxDur
+    for (let i = Math.max(1, beatIndex); i < next.length; i += 1) {
+      if (next[i]!.time <= next[i - 1]!.time + 0.01) {
+        next[i]!.time = Number((next[i - 1]!.time + MIN_BEAT_GAP_SECONDS).toFixed(4));
+      }
+    }
+    return next;
+  }
+
+  if (ripple === "interpolate_bar") {
+    // Interpolate beats between previous downbeat (or start) and next downbeat (or end)
+    const anchorPrevIdx = Math.max(0, beatIndex - 1);
+    const nextDownbeatIdx = next.findIndex(
+      (b, idx) => idx > beatIndex && b.beat === 1,
+    );
+    const rightAnchorIdx =
+      nextDownbeatIdx >= 0 ? nextDownbeatIdx : next.length - 1;
+    const maxAllowed =
+      rightAnchorIdx > beatIndex
+        ? next[rightAnchorIdx]!.time -
+          MIN_BEAT_GAP_SECONDS * (rightAnchorIdx - beatIndex)
+        : maxDur;
+    const clampedTarget = clamp(
+      newTimeSeconds,
+      minAllowed,
+      Math.max(minAllowed, maxAllowed),
+    );
+    next[beatIndex]!.time = Number(clampedTarget.toFixed(4));
+
+    // Re-space interior beats between beatIndex and rightAnchorIdx evenly
+    const spanSteps = rightAnchorIdx - beatIndex;
+    if (spanSteps >= 2) {
+      const spanDur = next[rightAnchorIdx]!.time - clampedTarget;
+      for (let k = 1; k < spanSteps; k += 1) {
+        next[beatIndex + k]!.time = Number(
+          (clampedTarget + (spanDur * k) / spanSteps).toFixed(4),
+        );
+      }
+    }
+    // Keep anchorPrevIdx referenced cleanly (already validated via minAllowed)
+    void anchorPrevIdx;
+    return next;
+  }
+
+  // Default: single-beat edit bounded tightly by immediate neighbors
+  const maxAllowed = after
+    ? Math.min(maxDur, after.time - MIN_BEAT_GAP_SECONDS)
+    : maxDur;
+  const clampedTarget = clamp(
+    newTimeSeconds,
+    minAllowed,
+    Math.max(minAllowed, maxAllowed),
+  );
+  next[beatIndex]!.time = Number(clampedTarget.toFixed(4));
+  return next;
+}
+
+/**
+ * Nudges an individual beat marker by `deltaSeconds` (e.g., -0.010 or +0.025).
+ */
+export function nudgeBeatMarker(
+  beats: readonly TempoBeat[],
+  beatIndex: number,
+  deltaSeconds: number,
+  options: {
+    ripple?: BeatEditRippleMode;
+    durationSeconds?: number;
+  } = {},
+): TempoBeat[] {
+  const cur = beats[beatIndex];
+  if (!cur) return [...beats];
+  return setBeatMarkerTime(beats, beatIndex, cur.time + deltaSeconds, options);
+}
+
+/**
+ * Inserts a new beat marker at `timeSeconds` and cleanly renumbers bars/beats.
+ */
+export function insertBeatMarker(
+  beats: readonly TempoBeat[],
+  timeSeconds: number,
+  timeSignature: string,
+  durationSeconds?: number,
+): TempoBeat[] {
+  const safeTime = clamp(
+    timeSeconds,
+    0,
+    durationSeconds !== undefined && durationSeconds > 0
+      ? durationSeconds
+      : Infinity,
+  );
+  // Avoid duplicate beat within 80 ms
+  if (beats.some((b) => Math.abs(b.time - safeTime) < 0.08)) {
+    return [...beats];
+  }
+  const firstPhase = beats[0] ? beats[0].beat - 1 : 0;
+  const times = [...beats.map((b) => b.time), safeTime];
+  return renumberBeatsChronologically(times, timeSignature, firstPhase);
+}
+
+/**
+ * Removes an individual beat marker and renumbers bars/beats while keeping >= 1 beat.
+ */
+export function deleteBeatMarker(
+  beats: readonly TempoBeat[],
+  beatIndex: number,
+  timeSignature: string,
+): TempoBeat[] {
+  if (beats.length <= 1 || beatIndex < 0 || beatIndex >= beats.length) {
+    return [...beats];
+  }
+  const firstPhase = beats[0] ? beats[0].beat - 1 : 0;
+  const remainingTimes = beats
+    .filter((_, idx) => idx !== beatIndex)
+    .map((b) => b.time);
+  return renumberBeatsChronologically(remainingTimes, timeSignature, firstPhase);
+}
+
+/**
  * Applies manual overrides (BPM override, half-time/double-time, downbeat offset nudge,
- * bar-1 phase shift, or time signature change) to an existing TempoMap beat array.
+ * bar-1 phase shift, time signature change, or direct individual beat-marker edits)
+ * to an existing TempoMap beat array.
  */
 export function applyTempoMapOverride(
   existingBeats: readonly TempoBeat[],
@@ -135,6 +477,55 @@ export function applyTempoMapOverride(
   const nextTimeSignature = override.timeSignature ?? currentTimeSignature;
   const [beatsPerBar] = parseTimeSignature(nextTimeSignature);
   const factor = override.halfDoubleFactor ?? 1;
+
+  // Case 0a: Direct replacement with explicitly edited TempoMap.beats
+  if (override.editedBeats && override.editedBeats.length > 0) {
+    const cleaned = [...override.editedBeats]
+      .filter((b) => Number.isFinite(b.time) && b.time >= 0)
+      .sort((a, b) => a.time - b.time)
+      .map((b) => ({
+        time: Number(b.time.toFixed(4)),
+        bar: Math.max(1, Math.round(b.bar)),
+        beat: Math.max(1, Math.min(beatsPerBar, Math.round(b.beat))),
+      }));
+    return {
+      beats: cleaned.length > 0 ? cleaned : [{ time: 0, bar: 1, beat: 1 }],
+      bpmEstimate: estimateMedianBpmFromBeats(cleaned, currentBpm),
+      timeSignature: nextTimeSignature,
+    };
+  }
+
+  // Case 0b: Direct individual beat-marker edit (nudge, set_time, insert, delete)
+  if (override.beatEdit) {
+    const edit = override.beatEdit;
+    let updatedBeats: TempoBeat[] = [...existingBeats];
+    if (edit.action === "nudge" && edit.beatIndex !== undefined && edit.deltaSeconds !== undefined) {
+      updatedBeats = nudgeBeatMarker(updatedBeats, edit.beatIndex, edit.deltaSeconds, {
+        ripple: edit.ripple,
+        durationSeconds: override.durationSeconds,
+      });
+    } else if (edit.action === "set_time" && edit.beatIndex !== undefined && edit.timeSeconds !== undefined) {
+      updatedBeats = setBeatMarkerTime(updatedBeats, edit.beatIndex, edit.timeSeconds, {
+        ripple: edit.ripple,
+        durationSeconds: override.durationSeconds,
+      });
+    } else if (edit.action === "insert" && edit.timeSeconds !== undefined) {
+      updatedBeats = insertBeatMarker(
+        updatedBeats,
+        edit.timeSeconds,
+        nextTimeSignature,
+        override.durationSeconds,
+      );
+    } else if (edit.action === "delete" && edit.beatIndex !== undefined) {
+      updatedBeats = deleteBeatMarker(updatedBeats, edit.beatIndex, nextTimeSignature);
+    }
+
+    return {
+      beats: updatedBeats.length > 0 ? updatedBeats : [{ time: 0, bar: 1, beat: 1 }],
+      bpmEstimate: estimateMedianBpmFromBeats(updatedBeats, currentBpm),
+      timeSignature: nextTimeSignature,
+    };
+  }
 
   // Case 1: Explicit BPM override or half/double factor -> regenerate clean grid anchored at downbeat
   if (override.bpmOverride !== undefined || factor !== 1) {
@@ -573,30 +964,44 @@ export function detectTempoMapFromPcm(
   const periodFrames = bestLag;
   const rawBpm = (60 * fps) / periodFrames;
 
-  // Dynamic programming beat tracker (Ellis 2007)
-  const tightness = 100;
+  // Drift-adaptive Dynamic Programming beat tracker (Ellis 2007 with relaxed tightness
+  // so organic ±8–15 BPM live rubato and tempo drift remain tightly tracked)
+  const tightness = 24;
   const cumScore = new Float64Array(numFrames);
   const backlink = new Int32Array(numFrames).fill(-1);
-  const searchMin = Math.max(1, Math.round(periodFrames * 0.5));
-  const searchMax = Math.max(searchMin + 1, Math.round(periodFrames * 1.5));
+  const localPeriodAtFrame = new Float32Array(numFrames).fill(periodFrames);
+  const searchMin = Math.max(1, Math.round(periodFrames * 0.62));
+  const searchMax = Math.max(searchMin + 1, Math.round(periodFrames * 1.48));
 
   for (let i = 0; i < numFrames; i += 1) {
     const local = onsetEnv[i] ?? 0;
     let bestVal = local;
     let bestPrev = -1;
+    let bestLagUsed = periodFrames;
     const lo = Math.max(0, i - searchMax);
     const hi = i - searchMin;
     for (let prev = lo; prev <= hi; prev += 1) {
       const lag = i - prev;
-      const logDev = Math.log(lag / periodFrames);
+      // Track against blended local + global period so smooth tempo ramps aren't pulled back
+      const expectedPeriod = 0.72 * (localPeriodAtFrame[prev] ?? periodFrames) + 0.28 * periodFrames;
+      const logDev = Math.log(lag / Math.max(1, expectedPeriod));
       const cand = (cumScore[prev] ?? 0) - tightness * logDev * logDev + local;
       if (cand > bestVal) {
         bestVal = cand;
         bestPrev = prev;
+        bestLagUsed = lag;
       }
     }
     cumScore[i] = bestVal;
     backlink[i] = bestPrev;
+    if (bestPrev >= 0) {
+      const prevPeriod = localPeriodAtFrame[bestPrev] ?? periodFrames;
+      localPeriodAtFrame[i] = clamp(
+        0.55 * prevPeriod + 0.45 * bestLagUsed,
+        periodFrames * 0.7,
+        periodFrames * 1.4,
+      );
+    }
   }
 
   // Backtrack from strongest beat near track end

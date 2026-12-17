@@ -13,6 +13,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import {
+  analyzeTempoDrift,
   computeTapTempoBpm,
   type MetronomeSubdivision,
 } from "@/core";
@@ -66,6 +67,7 @@ export function MetronomePanel({ compact = false }: MetronomePanelProps) {
   const activeTempoMap = useTransportStore((s) => s.activeTempoMap);
   const currentBar = useTransportStore((s) => s.currentBar);
   const currentBeat = useTransportStore((s) => s.currentBeat);
+  const liveLocalBpm = useTransportStore((s) => s.liveLocalBpm);
   const isGapSilent = useTransportStore((s) => s.isGapSilent);
   const isCountingIn = useTransportStore((s) => s.isCountingIn);
 
@@ -95,8 +97,15 @@ export function MetronomePanel({ compact = false }: MetronomePanelProps) {
     }
   };
 
-  const effectiveSongBpm = activeTempoMap
-    ? Number((activeTempoMap.bpm_estimate * (speed / 100)).toFixed(1))
+  const driftSummary = activeTempoMap
+    ? analyzeTempoDrift(
+        activeTempoMap.beats_json,
+        activeTempoMap.bpm_estimate,
+      )
+    : null;
+  const activeSongBpm = liveLocalBpm ?? activeTempoMap?.bpm_estimate ?? null;
+  const effectiveSongBpm = activeSongBpm
+    ? Number((activeSongBpm * (speed / 100)).toFixed(1))
     : null;
 
   return (
@@ -126,7 +135,11 @@ export function MetronomePanel({ compact = false }: MetronomePanelProps) {
             style={{ color: "var(--studio-accent)" }}
           />
           <div>
-            <h2 className="m-0 text-sm font-semibold">Precision Metronome</h2>
+            <h2 className="m-0 text-sm font-semibold">
+              {activeTempoMap && metronomeSyncToTempoMap
+                ? "Smart Tempo-Drift Metronome"
+                : "Precision Metronome"}
+            </h2>
             <p
               className="m-0 font-mono text-[11px] tabular-nums"
               style={{ color: "var(--studio-ink-muted)" }}
@@ -515,10 +528,34 @@ export function MetronomePanel({ compact = false }: MetronomePanelProps) {
           <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
           <span>
             {activeTempoMap && metronomeSyncToTempoMap
-              ? `Synced (${effectiveSongBpm} BPM @ ${speed}%)`
+              ? `Smart Sync (${activeSongBpm?.toFixed(1)} → ${effectiveSongBpm} BPM @ ${speed}%)`
               : "Sync to Song TempoMap"}
           </span>
         </button>
+
+        {driftSummary && metronomeSyncToTempoMap ? (
+          <span
+            data-testid="smart-metronome-drift-status"
+            className="rounded px-2 py-0.5 font-mono text-[11px] tabular-nums"
+            style={{
+              backgroundColor: driftSummary.hasTempoDrift
+                ? "var(--studio-accent-soft)"
+                : "var(--studio-well)",
+              border: `1px solid ${
+                driftSummary.hasTempoDrift
+                  ? "var(--studio-accent)"
+                  : "var(--studio-border)"
+              }`,
+              color: driftSummary.hasTempoDrift
+                ? "var(--studio-accent)"
+                : "var(--studio-ink-muted)",
+            }}
+          >
+            {driftSummary.hasTempoDrift
+              ? `Drift ${driftSummary.minBpm.toFixed(1)}–${driftSummary.maxBpm.toFixed(1)} BPM (±${(driftSummary.driftRangeBpm / 2).toFixed(1)})`
+              : `Locked ${driftSummary.medianBpm.toFixed(1)} BPM`}
+          </span>
+        ) : null}
 
         <div className="flex min-w-[125px] flex-1 items-center gap-2">
           <Volume2

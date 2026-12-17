@@ -122,13 +122,22 @@ export interface DailyPlanBuilderInput {
 }
 
 const DRILL_TAB_LABELS: Record<
-  "bend" | "vibrato" | "legato" | "timing" | "call_response" | "ear",
+  | "bend"
+  | "vibrato"
+  | "legato"
+  | "timing"
+  | "rhythm"
+  | "chord_vocabulary"
+  | "call_response"
+  | "ear",
   string
 > = {
   bend: "Bend Intonation",
   vibrato: "Vibrato Control",
   legato: "Legato Evenness",
   timing: "Funk Timing & Groove",
+  rhythm: "Funk Rhythm Guitar",
+  chord_vocabulary: "Fusion Chord Vocabulary",
   call_response: "Call & Response",
   ear: "Ear Training",
 };

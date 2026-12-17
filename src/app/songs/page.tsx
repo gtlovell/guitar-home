@@ -100,6 +100,7 @@ export default function SongsAndLessonsPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const backingBufferRef = useRef<AudioBuffer | null>(null);
   const stemBuffersRef = useRef<Partial<Record<StemKind, AudioBuffer>>>({});
+  const selectSongReqIdRef = useRef<number>(0);
 
   const [songs, setSongs] = useState<SongListItem[]>([]);
   const [selectedSongId, setSelectedSongId] = useState<string | null>(null);
@@ -251,6 +252,7 @@ export default function SongsAndLessonsPage() {
 
   const selectSong = useCallback(
     async (songId: string) => {
+      const reqId = ++selectSongReqIdRef.current;
       setIsLoadingSong(true);
       setErrorMessage(null);
       setActiveTakeId(null);
@@ -260,10 +262,12 @@ export default function SongsAndLessonsPage() {
 
       try {
         const res = await fetch(`/api/songs/${songId}`, { cache: "no-store" });
+        if (reqId !== selectSongReqIdRef.current) return;
         if (!res.ok) {
           throw new Error("Could not load song details from SQLite");
         }
         const detail = (await res.json()) as SongDetailResponse;
+        if (reqId !== selectSongReqIdRef.current) return;
         setSelectedSongId(songId);
         setActiveSong(detail.song);
         setActiveSampleRate(detail.sampleRate);
@@ -288,7 +292,9 @@ export default function SongsAndLessonsPage() {
           throw new Error("Stored audio asset is unavailable");
         }
         const arrayBuf = await audioRes.arrayBuffer();
+        if (reqId !== selectSongReqIdRef.current) return;
         const audioBuffer = await decodeAudioArrayBuffer(arrayBuf);
+        if (reqId !== selectSongReqIdRef.current) return;
         backingBufferRef.current = audioBuffer;
         setActiveSampleRate(audioBuffer.sampleRate);
 

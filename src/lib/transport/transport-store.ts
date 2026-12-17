@@ -43,6 +43,7 @@ export interface TransportState {
   activeTempoMap: TempoMap | null;
   currentBar: number;
   currentBeat: number; // 1..beatsPerBar
+  liveLocalBpm: number | null;
   isGapSilent: boolean;
   isCountingIn: boolean;
   inputLevelDb: number; // -60..0
@@ -94,6 +95,7 @@ export interface TransportState {
     beat: number;
     isGapMuted: boolean;
     isCountIn: boolean;
+    localBpm?: number;
   }) => void;
   setInputLevelDb: (db: number) => void;
   setInputClipping: (clipping: boolean) => void;
@@ -158,6 +160,7 @@ const INITIAL_STATE = {
   activeTempoMap: null as TempoMap | null,
   currentBar: 1,
   currentBeat: 1,
+  liveLocalBpm: null as number | null,
   isGapSilent: false,
   isCountingIn: false,
   inputLevelDb: -60,
@@ -262,6 +265,7 @@ export const useTransportStore = create<TransportState>((set) => ({
           currentTime: nextTime,
           currentBar: pos.bar,
           currentBeat: pos.beat,
+          liveLocalBpm: pos.localBpm,
         };
       }
       const beatsPerSecond = state.bpm / 60;
@@ -271,6 +275,7 @@ export const useTransportStore = create<TransportState>((set) => ({
         currentTime: nextTime,
         currentBar: Math.floor(totalBeats / beatsPerBar) + 1,
         currentBeat: (totalBeats % beatsPerBar) + 1,
+        liveLocalBpm: null,
       };
     }),
 
@@ -428,6 +433,7 @@ export const useTransportStore = create<TransportState>((set) => ({
       currentBeat: tick.beat,
       isGapSilent: tick.isGapMuted,
       isCountingIn: tick.isCountIn,
+      ...(tick.localBpm !== undefined ? { liveLocalBpm: tick.localBpm } : {}),
     }),
 
   setInputLevelDb: (db) =>

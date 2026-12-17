@@ -30,7 +30,8 @@ const DRILL_TYPE_LABELS: Record<Drill["type"], string> = {
   vibrato: "Vibrato Control",
   legato: "Legato Evenness",
   timing: "Funk Timing & Groove",
-  rhythm: "Rhythm Guitar",
+  rhythm: "Funk Rhythm Guitar",
+  chord_vocabulary: "Fusion Chord Vocabulary",
   call_response: "Call & Response",
   ear: "Ear Training",
 };

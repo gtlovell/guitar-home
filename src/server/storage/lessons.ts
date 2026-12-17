@@ -12,6 +12,7 @@ import {
   type LessonDocument,
   type LessonEditHistory,
   type LessonTempoMap,
+  type Tab,
   type TempoMap,
 } from "@/core";
 import type { ServerStorageContext } from "./sqlite-adapter";
@@ -368,6 +369,10 @@ export function saveLessonRecord(
   ctx: ServerStorageContext,
   lesson: LessonDocument,
   history: LessonEditHistory,
+  options?: {
+    tabFormat?: Tab["format"];
+    originalFilePath?: string | null;
+  },
 ): PersistedLessonRecord {
   const validated = resyncNotesToTempoMap(LessonDocumentSchema.parse(lesson));
   const cleanHistory = normalizeEditHistory(history);
@@ -376,14 +381,26 @@ export function saveLessonRecord(
 
   ctx.adapter.transaction(() => {
     const existingTab = ctx.repository.tabs.getById(tabId);
+    const resolvedFormat: Tab["format"] =
+      options?.tabFormat ??
+      existingTab?.format ??
+      validated.importedSource?.format ??
+      "internal";
+    const resolvedFilePath =
+      options?.originalFilePath !== undefined
+        ? options.originalFilePath
+        : (existingTab?.file_path ??
+            validated.importedSource?.originalAssetPath ??
+            null);
+
     const tabRow = {
       id: tabId,
-      format: "internal" as const,
+      format: resolvedFormat,
       data_json: {
         lessonDocument: validated,
         editHistory: cleanHistory,
       } as Record<string, unknown>,
-      file_path: existingTab?.file_path ?? null,
+      file_path: resolvedFilePath,
       tuning_json: validated.tuning,
       capo: validated.capo,
     };

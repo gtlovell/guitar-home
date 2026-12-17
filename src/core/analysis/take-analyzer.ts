@@ -31,6 +31,15 @@ import {
   type LegatoAnalysis,
   type NoteArticulation,
 } from "./legato-analyzer";
+import {
+  classifyNoteTransient,
+  type DetailedArticulationClass,
+  type TransientClassificationFeatures,
+} from "./articulation-classifier";
+import {
+  detectPolyphonicChordsInTake,
+  type PolyphonicChordEvent,
+} from "./polyphonic-chord-detector";
 
 export interface AnalyzedNote {
   id: string;
@@ -63,6 +72,10 @@ export interface AnalyzedNote {
   contourEndIndex: number;
   bend: BendAnalysis | null;
   vibrato: VibratoAnalysis | null;
+  /** M12: Acoustic pick-vs-legato / palm-mute / ghost-chuck classification. */
+  articulationClass?: DetailedArticulationClass;
+  articulationConfidence?: number;
+  transientFeatures?: TransientClassificationFeatures;
 }
 
 export interface TakeAnalysisOptions {
@@ -81,6 +94,12 @@ export interface TakeAnalysisOptions {
   lowConfidenceThreshold?: number;
   /** Minimum note duration in seconds. Default 0.035s. */
   minNoteDurationSec?: number;
+  /** Optional M12 polyphonic chord detection pass on clean DI takes. */
+  detectChords?: boolean;
+  /** Optional target candidate chord symbols for polyphonic detection. */
+  chordCandidates?: readonly string[];
+  /** Optional explicit windows for polyphonic chord recognition. */
+  chordWindows?: ReadonlyArray<{ startTimeSec: number; endTimeSec: number }>;
 }
 
 export interface TakeAnalysisResult {
@@ -95,6 +114,8 @@ export interface TakeAnalysisResult {
   vibratoPassages: VibratoAnalysis[];
   legato: LegatoAnalysis;
   lowConfidenceNoteCount: number;
+  /** M12: Optional polyphonic chord detections when `detectChords` is enabled. */
+  chords?: PolyphonicChordEvent[];
 }
 
 interface RawNoteSegment {
@@ -528,6 +549,19 @@ export function analyzeDiTake(
       }
     }
 
+    const prevNoteMidi =
+      notes.length > 0 ? notes[notes.length - 1]!.midiPitch : null;
+    const rawStartForClassifier = startTimeSec + latencyCompSec;
+    const rawEndForClassifier = endTimeSec + latencyCompSec;
+    const transient = classifyNoteTransient(samples, sampleRate, {
+      startTimeSec: rawStartForClassifier,
+      endTimeSec: rawEndForClassifier,
+      contourArticulation: seg.articulation,
+      pitchConfidence: meanConfidence,
+      prevMidi: prevNoteMidi,
+      currentMidi: midiPitch,
+    });
+
     notes.push({
       id,
       startTimeSec: Number(startTimeSec.toFixed(4)),
@@ -548,11 +582,23 @@ export function analyzeDiTake(
       contourEndIndex: seg.endIndex,
       bend,
       vibrato,
+      articulationClass: transient.articulationClass,
+      articulationConfidence: transient.confidence,
+      transientFeatures: transient.features,
     });
   }
 
   const legato = analyzeLegato(notes);
   const lowConfidenceNoteCount = notes.filter((n) => n.lowConfidence).length;
+
+  const chords = options.detectChords
+    ? detectPolyphonicChordsInTake(samples, {
+        sampleRate,
+        noiseGateDb,
+        candidateSymbols: options.chordCandidates,
+        windows: options.chordWindows,
+      })
+    : undefined;
 
   return {
     sampleRate,
@@ -566,5 +612,6 @@ export function analyzeDiTake(
     vibratoPassages,
     legato,
     lowConfidenceNoteCount,
+    ...(chords !== undefined ? { chords } : {}),
   };
 }

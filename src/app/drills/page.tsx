@@ -12,9 +12,10 @@ export default function DrillsPage() {
           className="m-0 mt-1 max-w-[65ch] text-sm"
           style={{ color: "var(--studio-ink-secondary)" }}
         >
-          Practice Bend Intonation, Vibrato Control, Legato Evenness, and Funk
-          Timing &amp; Groove directly from your dry DI signal with live
-          pitch-contour feedback, objective scoring, and SQLite take logging.
+          Practice Bend Intonation, Vibrato Control, Legato Evenness, Funk
+          Timing &amp; Groove, Funk Rhythm Guitar, and Fusion Chord Vocabulary
+          directly from your dry DI signal with live pitch-contour &amp;
+          polyphonic feedback, objective scoring, and SQLite take logging.
         </p>
       </header>
 

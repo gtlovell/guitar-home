@@ -4,3 +4,6 @@ export * from "./fretboard-geometry";
 export * from "./lesson-editor";
 export * from "./playabilitySolver";
 export * from "./localLessonGenerator";
+export * from "./ascii-tab-parser";
+export * from "./alphatab-score-mapper";
+export * from "./audio-sync-anchors";

@@ -308,3 +308,157 @@ export function synthesizeGuitarDiClip(
 
   return out;
 }
+
+export interface SynthPolyphonicStrumEvent {
+  startSec: number;
+  durationSec: number;
+  /** MIDI pitches sounding together in this chord/chop (empty for dead-string ghost chuck). */
+  midiNotes: readonly number[];
+  /** Style of strum articulation. */
+  style?: "open_chord" | "funk_chop" | "palm_mute" | "ghost_chuck";
+  /** Gain multiplier (default 0.45). */
+  gain?: number;
+  /** Downstroke string-to-string stagger in ms (default 8 ms). */
+  strumStaggerMs?: number;
+}
+
+export interface PolyphonicGuitarSynthOptions extends GuitarSynthOptions {
+  /** Optional overdrive gain (> 1 triggers hard clipping to test distortion gating). */
+  overdriveGain?: number;
+}
+
+/**
+ * Synthesizes clean-DI polyphonic electric guitar chords, staccato funk chops,
+ * palm-muted thumps, and percussive dead-string ghost chucks (M12 / LOV-289).
+ */
+export function synthesizePolyphonicGuitarDiClip(
+  options: PolyphonicGuitarSynthOptions,
+  strums: readonly SynthPolyphonicStrumEvent[],
+): Float32Array {
+  const { sampleRate, durationSec } = options;
+  const totalSamples = Math.max(1, Math.round(durationSec * sampleRate));
+  const out = new Float32Array(totalSamples);
+  const rand = createMulberry32(options.seed ?? 0x66756e6b);
+  const nyquist = sampleRate * 0.46;
+
+  const noiseAmp = options.noiseFloorAmplitude ?? 0.00025;
+  if (noiseAmp > 0) {
+    for (let i = 0; i < totalSamples; i += 1) {
+      out[i] = (rand() * 2 - 1) * noiseAmp;
+    }
+  }
+
+  for (const ev of strums) {
+    const style = ev.style ?? "open_chord";
+    const gain = ev.gain ?? 0.44;
+    const baseStart = Math.max(0, Math.round(ev.startSec * sampleRate));
+
+    if (style === "ghost_chuck") {
+      // Percussive muted dead-string funk chuck: crisp broadband scratch, ~42ms decay, no steady pitch
+      const chuckLen = Math.min(
+        totalSamples - baseStart,
+        Math.max(128, Math.round(Math.min(0.055, ev.durationSec) * sampleRate)),
+      );
+      let lp1 = 0;
+      let lp2 = 0;
+      for (let k = 0; k < chuckLen; k += 1) {
+        const localSec = k / sampleRate;
+        const white = rand() * 2 - 1;
+        lp1 = lp1 * 0.52 + white * 0.48;
+        lp2 = lp2 * 0.88 + white * 0.12;
+        const band = lp1 - lp2;
+        const env =
+          Math.min(1, localSec / 0.002) * Math.exp(-localSec * 58);
+        const sIdx = baseStart + k;
+        out[sIdx] = (out[sIdx] ?? 0) + band * env * gain * 1.15;
+      }
+      continue;
+    }
+
+    const voices = ev.midiNotes;
+    if (voices.length === 0) continue;
+
+    const staggerSec = (ev.strumStaggerMs ?? 8) / 1000;
+    const voiceNorm = 1 / Math.sqrt(voices.length);
+
+    const decayRate =
+      style === "palm_mute"
+        ? 16.5
+        : style === "funk_chop"
+          ? 7.5
+          : 1.25;
+    const harmonicRollOff = style === "palm_mute" ? 2.4 : 0.42;
+    const maxHarmonics = style === "palm_mute" ? 2 : 5;
+
+    for (let vIdx = 0; vIdx < voices.length; vIdx += 1) {
+      const midi = voices[vIdx]!;
+      const f0 = midiFloatToFrequency(midi);
+      const voiceStart = Math.max(
+        0,
+        Math.round((ev.startSec + vIdx * staggerSec) * sampleRate),
+      );
+      const voiceDur =
+        style === "palm_mute"
+          ? Math.min(ev.durationSec, 0.13)
+          : style === "funk_chop"
+            ? Math.min(ev.durationSec, 0.18)
+            : ev.durationSec;
+      const voiceSamples = Math.max(1, Math.round(voiceDur * sampleRate));
+      const voiceEnd = Math.min(totalSamples, voiceStart + voiceSamples);
+
+      let phase = (vIdx * 0.73) % (2 * Math.PI);
+      let pickLp1 = 0;
+      let pickLp2 = 0;
+
+      for (let s = voiceStart; s < voiceEnd; s += 1) {
+        const localSec = (s - voiceStart) / sampleRate;
+        phase += (2 * Math.PI * f0) / sampleRate;
+
+        const attack = Math.min(1, localSec / 0.0025);
+        const decay = Math.exp(-localSec * decayRate);
+        const remSec = (voiceEnd - 1 - s) / sampleRate;
+        const release = Math.min(1, remSec / 0.01);
+        const env = attack * decay * release;
+
+        let sample = 0;
+        for (let h = 0; h < maxHarmonics; h += 1) {
+          const harmNum = h + 1;
+          if (f0 * harmNum >= nyquist) break;
+          const baseW = GUITAR_HARMONIC_WEIGHTS[h] ?? 0;
+          const mutedW = style === "palm_mute" && h >= 1 ? baseW * 0.28 : baseW;
+          const hDecay = Math.exp(-localSec * harmonicRollOff * h);
+          sample += mutedW * hDecay * Math.sin(phase * harmNum);
+        }
+
+        sample *= 0.42 * env * gain * voiceNorm;
+
+        // Pick/strum click transient on initial attack
+        if (localSec < 0.007) {
+          const white = rand() * 2 - 1;
+          pickLp1 = pickLp1 * 0.65 + white * 0.35;
+          pickLp2 = pickLp2 * 0.92 + white * 0.08;
+          const click = (pickLp1 - pickLp2) * Math.exp(-localSec / 0.002);
+          sample += click * gain * voiceNorm * (style === "palm_mute" ? 0.32 : 0.55);
+        }
+
+        out[s] = (out[s] ?? 0) + sample;
+      }
+    }
+  }
+
+  // Optional distortion/clipping stage (used to verify clean-DI distortion rejection)
+  const drive = options.overdriveGain ?? 1;
+  for (let i = 0; i < totalSamples; i += 1) {
+    let v = (out[i] ?? 0) * drive;
+    if (drive > 1.5) {
+      // Hard diode clip
+      v = Math.max(-0.98, Math.min(0.98, v));
+    } else {
+      if (v > 0.95) v = 0.95;
+      else if (v < -0.95) v = -0.95;
+    }
+    out[i] = v;
+  }
+
+  return out;
+}

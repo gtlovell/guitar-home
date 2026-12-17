@@ -41,6 +41,10 @@ export interface ScheduledClickEvent {
   level: ClickAccentLevel;
   isCountIn: boolean;
   isGapMuted: boolean;
+  /** Instantaneous song BPM for the current beat interval (tracks organic tempo drift) */
+  localBpm?: number;
+  /** Speed-scaled audible click BPM (`localBpm * speedRatio`) */
+  effectiveBpm?: number;
 }
 
 export interface TempoMapPlaybackAnchor {
@@ -188,6 +192,8 @@ export function scheduleStandaloneMetronomeWindow(options: {
         level,
         isCountIn,
         isGapMuted: gapMuted,
+        localBpm: Number(bpm.toFixed(2)),
+        effectiveBpm: Number(bpm.toFixed(2)),
       });
     }
   }
@@ -333,6 +339,11 @@ export function scheduleTempoMapMetronomeWindow(options: {
           level = isAccented ? "accent" : "beat";
         }
 
+        const localBpm = Number(
+          Math.max(20, Math.min(360, 60 / beatDurationSong)).toFixed(2),
+        );
+        const effectiveBpm = Number((localBpm * speed).toFixed(2));
+
         events.push({
           audioTimeSeconds: audioTime,
           songTimeSeconds: Number(eventSongTime.toFixed(4)),
@@ -342,6 +353,8 @@ export function scheduleTempoMapMetronomeWindow(options: {
           level,
           isCountIn: false,
           isGapMuted: gapMuted,
+          localBpm,
+          effectiveBpm,
         });
       }
     }
@@ -349,6 +362,84 @@ export function scheduleTempoMapMetronomeWindow(options: {
 
   events.sort((a, b) => a.audioTimeSeconds - b.audioTimeSeconds);
   return events;
+}
+
+/**
+ * Lightweight deterministic fingerprint of `TempoMap.beats` so the Smart Metronome
+ * immediately detects individual manual beat-marker edits without recreating the engine.
+ */
+export function computeTempoMapBeatsFingerprint(
+  beats: readonly TempoBeat[],
+): string {
+  if (beats.length === 0) return "0:0";
+  let checksum = 0;
+  for (let i = 0; i < beats.length; i += 1) {
+    const b = beats[i]!;
+    checksum += Math.round(b.time * 10000) * ((i % 7) + 1) + b.bar * 13 + b.beat * 3;
+  }
+  const first = beats[0]!.time.toFixed(4);
+  const last = beats[beats.length - 1]!.time.toFixed(4);
+  return `${beats.length}:${first}:${last}:${checksum}`;
+}
+
+/**
+ * Measures maximum and median audio-clock offset (in ms) between scheduled primary clicks
+ * and ground-truth variable-tempo beat timestamps mapped through `anchor` at any speed.
+ */
+export function evaluateSmartMetronomeDriftAlignment(options: {
+  events: readonly ScheduledClickEvent[];
+  expectedBeatTimesSong: readonly number[];
+  anchor: TempoMapPlaybackAnchor;
+}): {
+  matchedCount: number;
+  totalExpected: number;
+  maxErrorMs: number;
+  medianErrorMs: number;
+  meanErrorMs: number;
+} {
+  const { events, expectedBeatTimesSong, anchor } = options;
+  const speed = Math.max(0.25, Math.min(1.0, anchor.speedRatio));
+  const primaryAudioTimes = events
+    .filter((e) => e.subdivisionIndex === 0 && !e.isCountIn)
+    .map((e) => e.audioTimeSeconds);
+
+  const errorsMs: number[] = [];
+  for (const songT of expectedBeatTimesSong) {
+    const expectedAudioT =
+      anchor.anchorContextTimeSeconds +
+      (songT - anchor.anchorInputTimeSeconds) / speed;
+    let bestErr = Infinity;
+    for (const scheduledAudioT of primaryAudioTimes) {
+      const err = Math.abs(scheduledAudioT - expectedAudioT) * 1000;
+      if (err < bestErr) bestErr = err;
+    }
+    if (Number.isFinite(bestErr)) {
+      errorsMs.push(bestErr);
+    }
+  }
+
+  if (errorsMs.length === 0) {
+    return {
+      matchedCount: 0,
+      totalExpected: expectedBeatTimesSong.length,
+      maxErrorMs: Infinity,
+      medianErrorMs: Infinity,
+      meanErrorMs: Infinity,
+    };
+  }
+
+  errorsMs.sort((a, b) => a - b);
+  const median = errorsMs[Math.floor(errorsMs.length / 2)] ?? 0;
+  const mean = errorsMs.reduce((acc, v) => acc + v, 0) / errorsMs.length;
+  const max = errorsMs[errorsMs.length - 1] ?? 0;
+
+  return {
+    matchedCount: errorsMs.length,
+    totalExpected: expectedBeatTimesSong.length,
+    maxErrorMs: Number(max.toFixed(3)),
+    medianErrorMs: Number(median.toFixed(3)),
+    meanErrorMs: Number(mean.toFixed(3)),
+  };
 }
 
 /**

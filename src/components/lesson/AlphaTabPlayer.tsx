@@ -15,6 +15,7 @@ import {
   type AlphaTexBarMeta,
   type EvaluatedNoteResult,
   type LessonDocument,
+  type LessonNote,
 } from "@/core";
 import {
   ensureStudioAudioContextRunning,
@@ -43,39 +44,131 @@ export interface AlphaTabPlayerProps {
 
 const SPEED_PRESETS = [50, 60, 75, 100] as const;
 
-function playPluckedPreviewTone(midiPitch: number, durationSec: number): void {
+function midiToHz(midi: number): number {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+/**
+ * Plays an articulated electric guitar preview note in Web Audio:
+ * supports multi-point bend/release curves, vibrato LFO, slides, palm mutes,
+ * ghost notes, grace notes, and legato attacks.
+ */
+function playArticulatedPreviewNote(note: LessonNote, durationSec: number): void {
   const ctx = getStudioAudioContext();
   if (!ctx || ctx.state !== "running") return;
   const now = ctx.currentTime;
-  const freq = 440 * Math.pow(2, (midiPitch - 69) / 12);
+  const isGhost = note.techniques.includes("ghost");
+  const isPalmMute = note.techniques.includes("palm_mute");
+  const isLegato =
+    note.techniques.includes("hammer_on") || note.techniques.includes("pull_off");
+  const isGrace = note.techniques.includes("grace");
+  const hasBend = note.techniques.includes("bend");
+  const hasVibrato = note.techniques.includes("vibrato");
+  const hasSlide = note.techniques.includes("slide");
+
+  const effectiveDur = isGhost
+    ? 0.065
+    : isPalmMute
+      ? Math.max(0.09, Math.min(0.24, durationSec * 0.5))
+      : Math.max(0.12, Math.min(2.4, durationSec));
+  const baseFreq = midiToHz(note.midiPitch);
 
   const osc = ctx.createOscillator();
   const filter = ctx.createBiquadFilter();
   const gain = ctx.createGain();
 
-  osc.type = "triangle";
-  osc.frequency.setValueAtTime(freq, now);
+  osc.type = isPalmMute || isGhost ? "triangle" : "sawtooth";
+  osc.frequency.setValueAtTime(baseFreq, now);
+
+  // Grace note quick ornamental approach (-2 semitones -> target)
+  if (isGrace) {
+    osc.frequency.setValueAtTime(midiToHz(note.midiPitch - 2), now);
+    osc.frequency.linearRampToValueAtTime(baseFreq, now + 0.04);
+  }
+
+  // Multi-point bend/release curve automation
+  if (hasBend) {
+    const curve =
+      note.bendCurve && note.bendCurve.length >= 2
+        ? note.bendCurve
+        : [
+            { position: 0, semitones: 0 },
+            { position: 0.38, semitones: note.bendSemitones ?? 2 },
+            { position: 1, semitones: note.bendSemitones ?? 2 },
+          ];
+    const startPt = curve[0]!;
+    osc.frequency.setValueAtTime(
+      midiToHz(note.midiPitch + startPt.semitones),
+      now + startPt.position * effectiveDur,
+    );
+    for (let i = 1; i < curve.length; i += 1) {
+      const pt = curve[i]!;
+      osc.frequency.linearRampToValueAtTime(
+        midiToHz(note.midiPitch + pt.semitones),
+        now + Math.max(0.015, pt.position * effectiveDur),
+      );
+    }
+  } else if (hasSlide) {
+    // Approximate slide glide pitch contour
+    const slideType = note.slideType ?? "legato";
+    if (slideType === "into_from_below") {
+      osc.frequency.setValueAtTime(midiToHz(note.midiPitch - 3), now);
+      osc.frequency.linearRampToValueAtTime(baseFreq, now + Math.min(0.09, effectiveDur * 0.35));
+    } else if (slideType === "into_from_above") {
+      osc.frequency.setValueAtTime(midiToHz(note.midiPitch + 3), now);
+      osc.frequency.linearRampToValueAtTime(baseFreq, now + Math.min(0.09, effectiveDur * 0.35));
+    } else if (slideType === "out_down") {
+      osc.frequency.setValueAtTime(baseFreq, now + effectiveDur * 0.45);
+      osc.frequency.linearRampToValueAtTime(midiToHz(note.midiPitch - 3), now + effectiveDur);
+    } else {
+      osc.frequency.setValueAtTime(baseFreq, now + effectiveDur * 0.55);
+      osc.frequency.linearRampToValueAtTime(midiToHz(note.midiPitch + 2), now + effectiveDur);
+    }
+  }
+
+  // Vibrato LFO modulation (5.5 Hz standard, 6.8 Hz wide)
+  let lfo: OscillatorNode | null = null;
+  if (hasVibrato && effectiveDur >= 0.18) {
+    lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    const wide = note.vibratoStyle === "wide";
+    lfo.frequency.value = wide ? 6.6 : 5.4;
+    const depthHz = baseFreq * (Math.pow(2, (wide ? 55 : 28) / 1200) - 1);
+    lfoGain.gain.setValueAtTime(0, now);
+    lfoGain.gain.linearRampToValueAtTime(
+      depthHz,
+      now + Math.min(0.16, effectiveDur * 0.35),
+    );
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc.frequency);
+    lfo.start(now);
+    lfo.stop(now + effectiveDur + 0.04);
+  }
 
   filter.type = "lowpass";
-  filter.frequency.setValueAtTime(Math.min(4200, freq * 6), now);
-  filter.frequency.exponentialRampToValueAtTime(
-    Math.max(400, freq * 1.8),
-    now + Math.max(0.08, Math.min(1.5, durationSec)),
-  );
+  const startCutoff = isPalmMute
+    ? Math.min(1100, baseFreq * 2.2)
+    : isGhost
+      ? 900
+      : Math.min(3600, baseFreq * 5.2);
+  const endCutoff = isPalmMute
+    ? Math.max(240, baseFreq * 1.15)
+    : Math.max(380, baseFreq * 1.6);
+  filter.frequency.setValueAtTime(startCutoff, now);
+  filter.frequency.exponentialRampToValueAtTime(endCutoff, now + effectiveDur);
 
+  const peakGain = isGhost ? 0.045 : isPalmMute ? 0.11 : isLegato ? 0.115 : 0.135;
+  const attackSec = isLegato ? 0.018 : 0.006;
   gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.linearRampToValueAtTime(0.14, now + 0.008);
-  gain.gain.exponentialRampToValueAtTime(
-    0.0001,
-    now + Math.max(0.12, Math.min(2.2, durationSec)),
-  );
+  gain.gain.linearRampToValueAtTime(peakGain, now + attackSec);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + effectiveDur);
 
   osc.connect(filter);
   filter.connect(gain);
   gain.connect(ctx.destination);
 
   osc.start(now);
-  osc.stop(now + Math.max(0.14, Math.min(2.3, durationSec)));
+  osc.stop(now + effectiveDur + 0.03);
 }
 
 /**
@@ -160,7 +253,7 @@ export function AlphaTabPlayer({
       ) {
         activeIds.add(note.id);
         if (!lastAuditionedIdsRef.current.has(note.id)) {
-          playPluckedPreviewTone(note.midiPitch, note.durationBeats * beatDurSec);
+          playArticulatedPreviewNote(note, note.durationBeats * beatDurSec);
         }
       }
     }

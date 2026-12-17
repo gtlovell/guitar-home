@@ -12,6 +12,10 @@ import React, {
 import {
   Activity,
   AudioLines,
+  Eye,
+  EyeOff,
+  Guitar,
+  Layers,
   Mic,
   SlidersHorizontal,
   Square,
@@ -22,6 +26,8 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_BEND_DRILL_CONFIG,
+  DEFAULT_CHORD_VOCAB_DRILL_CONFIG,
+  DEFAULT_FUNK_RHYTHM_DRILL_CONFIG,
   DEFAULT_LEGATO_DRILL_CONFIG,
   DEFAULT_SCORING_CONFIG,
   DEFAULT_TIMING_DRILL_CONFIG,
@@ -29,17 +35,23 @@ import {
   FRET_ZONES,
   STANDARD_GUITAR_TUNING,
   buildBendDrillPlan,
+  buildChordVocabularyDrillPlan,
+  buildFunkRhythmDrillPlan,
   buildLegatoDrillPlan,
   buildTimingDrillPlan,
   buildVibratoDrillPlan,
   decodeWavPcm,
   evaluateBendDrill,
+  evaluateChordVocabularyDrill,
+  evaluateFunkRhythmDrill,
   evaluateLegatoDrill,
   evaluateTimingDrill,
   evaluateVibratoDrill,
   midiToNoteName,
   resolveScoringConfig,
   synthesizeBendDrillTake,
+  synthesizeChordVocabularyDrillTake,
+  synthesizeFunkRhythmDrillTake,
   synthesizeLegatoDrillTake,
   synthesizeTimingDrillTake,
   synthesizeVibratoDrillTake,
@@ -48,12 +60,20 @@ import {
   type BendDrillConfig,
   type BendDrillEvaluation,
   type BendIntervalSemitones,
+  type ChordDrillMode,
+  type ChordVocabularyDrillConfig,
+  type ChordVocabularyDrillEvaluation,
   type Drill,
   type FretZoneId,
+  type FunkRhythmDrillConfig,
+  type FunkRhythmDrillEvaluation,
+  type FunkRhythmPatternId,
+  type FusionChordCategory,
   type LegatoDrillConfig,
   type LegatoDrillEvaluation,
   type LegatoPatternId,
   type LegatoSubdivision,
+  type NeckPositionZone,
   type NoteResult,
   type ScoringConfig,
   type TimingDrillConfig,
@@ -80,7 +100,13 @@ import { TakeSummaryCard } from "./TakeSummaryCard";
 import { TimingOffsetHistogram } from "./TimingOffsetHistogram";
 import { VibratoRibbon, type LiveVibratoSample } from "./VibratoRibbon";
 
-type DrillTabId = "bend" | "vibrato" | "legato" | "timing";
+type DrillTabId =
+  | "bend"
+  | "vibrato"
+  | "legato"
+  | "timing"
+  | "rhythm"
+  | "chord_vocabulary";
 
 interface PersistedAttemptRow extends Attempt {
   score: AttemptScore | null;
@@ -118,6 +144,18 @@ const DRILL_TABS: readonly {
     target: "±15 ms bias · SD",
     icon: Timer,
   },
+  {
+    id: "rhythm",
+    label: "Funk Rhythm Guitar",
+    target: "16th chops & mutes",
+    icon: Guitar,
+  },
+  {
+    id: "chord_vocabulary",
+    label: "Fusion Chord Vocab",
+    target: "maj7#11 · m9 · 13 · /",
+    icon: Layers,
+  },
 ] as const;
 
 export function TechniqueDrillsStudio() {
@@ -127,6 +165,8 @@ export function TechniqueDrillsStudio() {
     vibrato: null,
     legato: null,
     timing: null,
+    rhythm: null,
+    chord_vocabulary: null,
   });
 
   // Shared studio audio/transport settings
@@ -157,7 +197,9 @@ export function TechniqueDrillsStudio() {
       tabParam === "bend" ||
       tabParam === "vibrato" ||
       tabParam === "legato" ||
-      tabParam === "timing"
+      tabParam === "timing" ||
+      tabParam === "rhythm" ||
+      tabParam === "chord_vocabulary"
     ) {
       setActiveTab(tabParam);
     }
@@ -186,6 +228,14 @@ export function TechniqueDrillsStudio() {
   const [timingConfig, setTimingConfig] = useState<TimingDrillConfig>(
     DEFAULT_TIMING_DRILL_CONFIG,
   );
+  const [rhythmConfig, setRhythmConfig] = useState<FunkRhythmDrillConfig>(
+    DEFAULT_FUNK_RHYTHM_DRILL_CONFIG,
+  );
+  const [chordConfig, setChordConfig] = useState<ChordVocabularyDrillConfig>(
+    DEFAULT_CHORD_VOCAB_DRILL_CONFIG,
+  );
+  const [selectedChordStepIdx, setSelectedChordStepIdx] = useState<number>(0);
+  const [sightRevealVoicing, setSightRevealVoicing] = useState<boolean>(false);
 
   // Active evaluations per drill
   const [bendEval, setBendEval] = useState<BendDrillEvaluation | null>(null);
@@ -198,6 +248,10 @@ export function TechniqueDrillsStudio() {
   const [timingEval, setTimingEval] = useState<TimingDrillEvaluation | null>(
     null,
   );
+  const [rhythmEval, setRhythmEval] =
+    useState<FunkRhythmDrillEvaluation | null>(null);
+  const [chordEval, setChordEval] =
+    useState<ChordVocabularyDrillEvaluation | null>(null);
 
   // Live DI pitch trace buffers for real-time Bend gauge & Vibrato ribbon
   const [liveBendTrace, setLiveBendTrace] = useState<LivePitchTraceSample[]>([]);
@@ -216,6 +270,8 @@ export function TechniqueDrillsStudio() {
     vibrato: null,
     legato: null,
     timing: null,
+    rhythm: null,
+    chord_vocabulary: null,
   });
   const [referenceStatus, setReferenceStatus] = useState<string | null>(null);
   const [drillError, setDrillError] = useState<string | null>(null);
@@ -236,6 +292,14 @@ export function TechniqueDrillsStudio() {
   const timingPlan = useMemo(
     () => buildTimingDrillPlan(timingConfig),
     [timingConfig],
+  );
+  const rhythmPlan = useMemo(
+    () => buildFunkRhythmDrillPlan(rhythmConfig),
+    [rhythmConfig],
+  );
+  const chordPlan = useMemo(
+    () => buildChordVocabularyDrillPlan(chordConfig),
+    [chordConfig],
   );
 
   const calibratedLatencyMs = activeDeviceProfile?.inputLatencyMs ?? 0;
@@ -380,12 +444,59 @@ export function TechniqueDrillsStudio() {
       const latencyToApply = overrideLatencyMs ?? calibratedLatencyMs;
 
       try {
+        const attemptId = `attempt-${tab}-${Date.now()}`;
+
+        if (tab === "rhythm") {
+          const evalResult = evaluateFunkRhythmDrill(
+            attemptId,
+            rhythmConfig,
+            samples,
+            sampleRate,
+            {
+              noiseGateDb,
+              deviceInputLatencyMs: latencyToApply,
+              scoringConfig,
+            },
+          );
+          setRhythmEval(evalResult);
+          await persistScoredDrillAttempt({
+            tab: "rhythm",
+            drillId: evalResult.plan.drillId,
+            drillSettings: { ...rhythmConfig },
+            tempo: rhythmConfig.bpm,
+            summary: evalResult.scoring,
+          });
+          return;
+        }
+
+        if (tab === "chord_vocabulary") {
+          const evalResult = evaluateChordVocabularyDrill(
+            attemptId,
+            chordConfig,
+            samples,
+            sampleRate,
+            {
+              noiseGateDb,
+              deviceInputLatencyMs: latencyToApply,
+              scoringConfig,
+            },
+          );
+          setChordEval(evalResult);
+          await persistScoredDrillAttempt({
+            tab: "chord_vocabulary",
+            drillId: evalResult.plan.drillId,
+            drillSettings: { ...chordConfig },
+            tempo: chordConfig.bpm,
+            summary: evalResult.scoring,
+          });
+          return;
+        }
+
         const analyzed = await analyzeDiTakeInWorker(samples, {
           sampleRate,
           noiseGateDb,
           latencyCompensationMs: latencyToApply,
         });
-        const attemptId = `attempt-${tab}-${Date.now()}`;
 
         if (tab === "bend") {
           const evalResult = evaluateBendDrill(
@@ -475,6 +586,8 @@ export function TechniqueDrillsStudio() {
       vibratoConfig,
       legatoConfig,
       timingConfig,
+      rhythmConfig,
+      chordConfig,
       scoringConfig,
       persistScoredDrillAttempt,
     ],
@@ -748,6 +861,69 @@ export function TechniqueDrillsStudio() {
       };
     }
 
+    if (activeTab === "rhythm") {
+      const f = rhythmPlan.config.fretPosition;
+      const activeNotes: FretboardNoteMarker[] = [
+        { id: "rf-4", string: 4, fret: f, leftFinger: 1, fingeringSource: "visible", confidence: 1 },
+        { id: "rf-3", string: 3, fret: f, leftFinger: 1, fingeringSource: "visible", confidence: 1 },
+        { id: "rf-2", string: 2, fret: f + 1, leftFinger: 2, fingeringSource: "visible", confidence: 1 },
+        { id: "rf-1", string: 1, fret: f, leftFinger: 1, fingeringSource: "visible", confidence: 1 },
+      ];
+      return {
+        title: `Funk Rhythm Chop Voicing — ${rhythmPlan.chordSymbol}`,
+        subtitle: `${rhythmPlan.label} · ${rhythmPlan.config.bpm} BPM · ${rhythmPlan.slots.length} 16th slots`,
+        startFret: Math.max(0, f - 2),
+        endFret: Math.min(24, f + 5),
+        activeNotes,
+        upcomingNotes: [],
+        noteErrorOverlay: [],
+      };
+    }
+
+    if (activeTab === "chord_vocabulary") {
+      const safeIdx = Math.max(
+        0,
+        Math.min(chordPlan.steps.length - 1, selectedChordStepIdx),
+      );
+      const step = chordPlan.steps[safeIdx] ?? chordPlan.steps[0];
+      const hideShape =
+        chordConfig.mode === "sight_playing" && !sightRevealVoicing && !chordEval;
+      const activeNotes: FretboardNoteMarker[] =
+        step && !hideShape
+          ? step.voicing.tones.map((t, idx) => ({
+              id: `${step.id}-t-${idx}`,
+              string: t.string,
+              fret: t.fret,
+              midiPitch: t.midiPitch,
+              leftFinger: t.leftFinger,
+              label: t.degreeLabel,
+              fingeringSource: "visible",
+              confidence: 1,
+            }))
+          : [];
+      const minF =
+        step && step.voicing.tones.length > 0
+          ? Math.min(...step.voicing.tones.map((t) => t.fret))
+          : 0;
+      const maxF =
+        step && step.voicing.tones.length > 0
+          ? Math.max(...step.voicing.tones.map((t) => t.fret))
+          : 15;
+      return {
+        title: step
+          ? `Fusion Voicing — ${step.voicing.symbol} (${step.voicing.positionLabel})`
+          : "Fusion Chord Vocabulary",
+        subtitle: hideShape
+          ? `Sight-Playing Mode: find ${step?.voicing.symbol ?? "voicing"} in ${step?.voicing.positionLabel ?? "zone"} (click Reveal Shape to peek)`
+          : `${step?.voicing.category ?? "fusion"} voicing · clean DI polyphonic detection enabled`,
+        startFret: Math.max(0, minF - 2),
+        endFret: Math.min(24, maxF + 3),
+        activeNotes,
+        upcomingNotes: [],
+        noteErrorOverlay: [],
+      };
+    }
+
     // Timing & Groove
     const uniquePositions = new Map<string, FretboardNoteMarker>();
     for (const exp of timingPlan.expectedNotes) {
@@ -795,6 +971,12 @@ export function TechniqueDrillsStudio() {
     timingConfig,
     timingPlan,
     timingEval,
+    rhythmPlan,
+    chordConfig.mode,
+    chordPlan,
+    chordEval,
+    selectedChordStepIdx,
+    sightRevealVoicing,
   ]);
 
   const livePitchOverlay = useMemo(
@@ -2449,6 +2631,649 @@ export function TechniqueDrillsStudio() {
               subtitle={`${timingConfig.bpm} BPM · ${timingConfig.bars} bars · Device latency -${timingEval.appliedLatencyMs.toFixed(1)} ms applied`}
               summary={timingEval.scoring}
               persistedAttemptId={lastPersistedIds.timing}
+              saving={savingAttempt}
+              compactTable
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* ================================================================= */}
+      {/* TAB 5: FUNK RHYTHM-GUITAR DRILL (M12 / LOV-289)                   */}
+      {/* ================================================================= */}
+      {activeTab === "rhythm" ? (
+        <div
+          id="drill-panel-rhythm"
+          role="tabpanel"
+          aria-labelledby="drill-tab-rhythm"
+          data-testid="drill-panel-rhythm"
+          className="flex flex-col gap-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="m-0 text-sm font-semibold">
+                Funk Rhythm-Guitar Drill (16th Chops, Palm Mutes &amp; Ghost Chucks)
+              </h3>
+              <p
+                className="m-0 text-xs"
+                style={{ color: "var(--studio-ink-muted)" }}
+              >
+                Measures strum/chop timing offset, timing SD, muted-note consistency,
+                and accent-vs-ghost separation using acoustic transient classification.
+              </p>
+            </div>
+          </div>
+
+          <div
+            className="grid gap-3 rounded-lg p-3 sm:grid-cols-3"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+            }}
+          >
+            <label className="flex flex-col gap-1 text-xs">
+              <span style={{ color: "var(--studio-ink-muted)" }}>Groove Pattern</span>
+              <select
+                data-testid="rhythm-pattern-select"
+                value={rhythmConfig.pattern}
+                onChange={(e) =>
+                  setRhythmConfig((prev) => ({
+                    ...prev,
+                    pattern: e.target.value as FunkRhythmPatternId,
+                  }))
+                }
+                className="h-8 rounded-md px-2 text-xs"
+                style={{
+                  backgroundColor: "var(--studio-surface)",
+                  border: "1px solid var(--studio-border)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                <option value="james_brown_16ths">James Brown 16th Chops &amp; Ghosts</option>
+                <option value="nile_rodgers_chops">Session Syncopated Chops</option>
+                <option value="palm_mute_pocket">Tight Palm-Mute 16th Pocket</option>
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1 text-xs">
+              <span style={{ color: "var(--studio-ink-muted)" }}>
+                Tempo ({rhythmConfig.bpm} BPM)
+              </span>
+              <input
+                type="range"
+                data-testid="rhythm-bpm-slider"
+                min={70}
+                max={135}
+                step={2}
+                value={rhythmConfig.bpm}
+                onChange={(e) =>
+                  setRhythmConfig((prev) => ({
+                    ...prev,
+                    bpm: Number(e.target.value),
+                  }))
+                }
+                className="studio-range mt-1.5"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-xs">
+              <span style={{ color: "var(--studio-ink-muted)" }}>Bars</span>
+              <select
+                data-testid="rhythm-bars-select"
+                value={rhythmConfig.bars}
+                onChange={(e) =>
+                  setRhythmConfig((prev) => ({
+                    ...prev,
+                    bars: Number(e.target.value),
+                  }))
+                }
+                className="h-8 rounded-md px-2 font-mono text-xs"
+                style={{
+                  backgroundColor: "var(--studio-surface)",
+                  border: "1px solid var(--studio-border)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                <option value={1}>1 Bar (16 slots)</option>
+                <option value={2}>2 Bars (32 slots)</option>
+              </select>
+            </label>
+          </div>
+
+          {/* Visual 16th-note Chop / PM / Ghost Pattern Grid */}
+          <div className="grid grid-cols-8 gap-1 sm:grid-cols-16">
+            {rhythmPlan.slots.slice(0, 16).map((slot) => {
+              const res = rhythmEval?.chopResults.find((c) => c.slotId === slot.id);
+              const badgeColor =
+                slot.kind === "chop"
+                  ? "var(--studio-accent)"
+                  : slot.kind === "palm_mute"
+                    ? "var(--studio-primary-text)"
+                    : "var(--studio-ink-muted)";
+              return (
+                <div
+                  key={slot.id}
+                  data-testid={`rhythm-slot-${slot.slotIndex}`}
+                  className="flex flex-col items-center rounded p-1 font-mono text-[10px]"
+                  style={{
+                    backgroundColor:
+                      res?.status === "hit"
+                        ? "oklch(0.24 0.06 150)"
+                        : res?.status === "wrong_muting"
+                          ? "oklch(0.24 0.07 40)"
+                          : "var(--studio-well)",
+                    border: `1px solid ${
+                      res?.status === "hit"
+                        ? "var(--studio-success)"
+                        : res?.status === "wrong_muting"
+                          ? "var(--studio-warning)"
+                          : "var(--studio-border)"
+                    }`,
+                  }}
+                >
+                  <span style={{ color: "var(--studio-ink-muted)" }}>
+                    {slot.subLabel === "1" ? slot.beat : slot.subLabel}
+                  </span>
+                  <span className="font-bold" style={{ color: badgeColor }}>
+                    {slot.kind === "chop" ? "CHOP" : slot.kind === "palm_mute" ? "PM" : "×"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Action buttons */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="rhythm-record-btn"
+              disabled={busy}
+              onClick={() => void handleToggleLiveRecord()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-semibold disabled:opacity-50"
+              style={{
+                backgroundColor: isRecordingLive
+                  ? "var(--studio-danger)"
+                  : "var(--studio-primary)",
+                color: isRecordingLive ? "#fff" : "var(--studio-primary-fg)",
+              }}
+            >
+              {isRecordingLive ? (
+                <Square aria-hidden="true" className="h-3.5 w-3.5" />
+              ) : (
+                <Mic aria-hidden="true" className="h-3.5 w-3.5" />
+              )}
+              <span>{isRecordingLive ? "Stop & Score DI" : "Record DI Take"}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="rhythm-run-clean-btn"
+              disabled={busy}
+              onClick={() =>
+                void scoreSamplesForTab(
+                  "rhythm",
+                  synthesizeFunkRhythmDrillTake(rhythmConfig, "clean", 44100),
+                  44100,
+                  0,
+                )
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--studio-accent-soft)",
+                border: "1px solid var(--studio-accent)",
+                color: "var(--studio-accent)",
+              }}
+            >
+              <span>Run Clean Funk Fixture</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="rhythm-run-unmuted-btn"
+              disabled={busy}
+              onClick={() =>
+                void scoreSamplesForTab(
+                  "rhythm",
+                  synthesizeFunkRhythmDrillTake(
+                    rhythmConfig,
+                    "unmuted_ghosts",
+                    44100,
+                  ),
+                  44100,
+                  0,
+                )
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink-secondary)",
+              }}
+            >
+              <span>Simulate Unmuted Ghosts</span>
+            </button>
+
+            <label
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink-secondary)",
+              }}
+            >
+              <Upload aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Score WAV</span>
+              <input
+                type="file"
+                accept=".wav,audio/wav"
+                data-testid="rhythm-wav-upload"
+                onChange={(e) => void handleWavUpload(e)}
+                className="sr-only"
+              />
+            </label>
+          </div>
+
+          {rhythmEval ? (
+            <div
+              data-testid="rhythm-metrics-summary"
+              className="grid gap-2.5 sm:grid-cols-4"
+            >
+              <div
+                className="rounded-lg p-2.5 font-mono"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: "1px solid var(--studio-border)",
+                }}
+              >
+                <div className="text-[10px]" style={{ color: "var(--studio-ink-muted)" }}>
+                  Chop Timing Bias
+                </div>
+                <div className="text-sm font-bold">
+                  {rhythmEval.meanOffsetMs !== null
+                    ? `${rhythmEval.meanOffsetMs >= 0 ? "+" : ""}${rhythmEval.meanOffsetMs} ms`
+                    : "—"}
+                </div>
+              </div>
+              <div
+                className="rounded-lg p-2.5 font-mono"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: "1px solid var(--studio-border)",
+                }}
+              >
+                <div className="text-[10px]" style={{ color: "var(--studio-ink-muted)" }}>
+                  Timing SD
+                </div>
+                <div className="text-sm font-bold">
+                  {rhythmEval.timingSdMs !== null ? `${rhythmEval.timingSdMs} ms` : "—"}
+                </div>
+              </div>
+              <div
+                className="rounded-lg p-2.5 font-mono"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: "1px solid var(--studio-border)",
+                }}
+              >
+                <div className="text-[10px]" style={{ color: "var(--studio-ink-muted)" }}>
+                  Muted-Note Consistency
+                </div>
+                <div
+                  data-testid="rhythm-muted-consistency"
+                  className="text-sm font-bold"
+                  style={{ color: "var(--studio-accent)" }}
+                >
+                  {rhythmEval.mutedNoteConsistency}%
+                </div>
+              </div>
+              <div
+                className="rounded-lg p-2.5 font-mono"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: "1px solid var(--studio-border)",
+                }}
+              >
+                <div className="text-[10px]" style={{ color: "var(--studio-ink-muted)" }}>
+                  Accent / Ghost Separation
+                </div>
+                <div className="text-sm font-bold">
+                  {rhythmEval.accentVsGhostSeparationDb !== null
+                    ? `${rhythmEval.accentVsGhostSeparationDb >= 0 ? "+" : ""}${rhythmEval.accentVsGhostSeparationDb} dB`
+                    : "—"}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {rhythmEval ? (
+            <TakeSummaryCard
+              title={`Funk Rhythm Guitar — ${rhythmPlan.label}`}
+              subtitle={`${rhythmConfig.bpm} BPM · ${rhythmPlan.slots.length} chops/ghosts · Muted consistency ${rhythmEval.mutedNoteConsistency}%`}
+              summary={rhythmEval.scoring}
+              persistedAttemptId={lastPersistedIds.rhythm}
+              saving={savingAttempt}
+              compactTable
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* ================================================================= */}
+      {/* TAB 6: FUSION CHORD-VOCABULARY DRILL (M12 / LOV-289)              */}
+      {/* ================================================================= */}
+      {activeTab === "chord_vocabulary" ? (
+        <div
+          id="drill-panel-chord_vocabulary"
+          role="tabpanel"
+          aria-labelledby="drill-tab-chord_vocabulary"
+          data-testid="drill-panel-chord_vocabulary"
+          className="flex flex-col gap-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="m-0 text-sm font-semibold">
+                Fusion Chord-Vocabulary Drill (Polyphonic Clean-DI Detection)
+              </h3>
+              <p
+                className="m-0 text-xs"
+                style={{ color: "var(--studio-ink-muted)" }}
+              >
+                Voicing recognition &amp; sight-playing for maj7#11, m9, 13, sus, and
+                slash chords across fretboard positions. Strictly confidence-gated for
+                clean DI guitar.
+              </p>
+            </div>
+          </div>
+
+          <div
+            className="grid gap-3 rounded-lg p-3 sm:grid-cols-4"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+            }}
+          >
+            <label className="flex flex-col gap-1 text-xs">
+              <span style={{ color: "var(--studio-ink-muted)" }}>Chord Family</span>
+              <select
+                data-testid="chord-category-select"
+                value={chordConfig.category}
+                onChange={(e) => {
+                  setChordConfig((prev) => ({
+                    ...prev,
+                    category: e.target.value as FusionChordCategory,
+                  }));
+                  setSelectedChordStepIdx(0);
+                }}
+                className="h-8 rounded-md px-2 text-xs"
+                style={{
+                  backgroundColor: "var(--studio-surface)",
+                  border: "1px solid var(--studio-border)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                <option value="all">All 5 Fusion Families</option>
+                <option value="maj7#11">maj7#11 (Lydian)</option>
+                <option value="m9">m9 (Dorian/Fusion)</option>
+                <option value="13">13 (Dominant)</option>
+                <option value="sus">sus (7sus4 / 9sus4)</option>
+                <option value="slash">Slash Chords (Fmaj7/G, G/A...)</option>
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1 text-xs">
+              <span style={{ color: "var(--studio-ink-muted)" }}>Drill Mode</span>
+              <select
+                data-testid="chord-mode-select"
+                value={chordConfig.mode}
+                onChange={(e) => {
+                  setChordConfig((prev) => ({
+                    ...prev,
+                    mode: e.target.value as ChordDrillMode,
+                  }));
+                  setSightRevealVoicing(false);
+                }}
+                className="h-8 rounded-md px-2 text-xs"
+                style={{
+                  backgroundColor: "var(--studio-surface)",
+                  border: "1px solid var(--studio-border)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                <option value="voicing_recognition">Voicing Recognition</option>
+                <option value="sight_playing">Sight-Playing (Hide Shape)</option>
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1 text-xs">
+              <span style={{ color: "var(--studio-ink-muted)" }}>Fretboard Zone</span>
+              <select
+                data-testid="chord-zone-select"
+                value={chordConfig.positionZone}
+                onChange={(e) => {
+                  setChordConfig((prev) => ({
+                    ...prev,
+                    positionZone: e.target.value as NeckPositionZone,
+                  }));
+                  setSelectedChordStepIdx(0);
+                }}
+                className="h-8 rounded-md px-2 text-xs"
+                style={{
+                  backgroundColor: "var(--studio-surface)",
+                  border: "1px solid var(--studio-border)",
+                  color: "var(--studio-ink)",
+                }}
+              >
+                <option value="all">All Positions</option>
+                <option value="low">Low (Frets 2–5)</option>
+                <option value="mid">Mid (Frets 5–12)</option>
+                <option value="high">High (Frets 10–15)</option>
+              </select>
+            </label>
+
+            <div className="flex items-end">
+              {chordConfig.mode === "sight_playing" ? (
+                <button
+                  type="button"
+                  data-testid="chord-sight-reveal-btn"
+                  onClick={() => setSightRevealVoicing((v) => !v)}
+                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+                  style={{
+                    backgroundColor: "var(--studio-surface)",
+                    border: "1px solid var(--studio-border-strong)",
+                    color: "var(--studio-accent)",
+                  }}
+                >
+                  {sightRevealVoicing ? (
+                    <>
+                      <EyeOff aria-hidden="true" className="h-3.5 w-3.5" />
+                      <span>Hide Voicing</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye aria-hidden="true" className="h-3.5 w-3.5" />
+                      <span>Reveal Voicing</span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <span
+                  className="font-mono text-[11px]"
+                  style={{ color: "var(--studio-ink-muted)" }}
+                >
+                  {chordPlan.steps.length} target voicings · click any card to inspect
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Clickable Chord Progression Prompt Cards */}
+          <div className="grid gap-2 sm:grid-cols-5">
+            {chordPlan.steps.map((step, idx) => {
+              const isSel = idx === selectedChordStepIdx;
+              const stepRes = chordEval?.stepResults[idx];
+              return (
+                <button
+                  key={step.id}
+                  type="button"
+                  data-testid={`chord-step-card-${idx}`}
+                  onClick={() => setSelectedChordStepIdx(idx)}
+                  className="flex flex-col items-start gap-1 rounded-lg p-2.5 text-left transition-colors"
+                  style={{
+                    backgroundColor: isSel
+                      ? "var(--studio-surface-hover)"
+                      : "var(--studio-well)",
+                    border: `1px solid ${
+                      stepRes?.matched
+                        ? "var(--studio-success)"
+                        : stepRes?.gated
+                          ? "var(--studio-warning)"
+                          : isSel
+                            ? "var(--studio-accent)"
+                            : "var(--studio-border)"
+                    }`,
+                  }}
+                >
+                  <div className="flex w-full items-center justify-between">
+                    <span className="font-mono text-sm font-bold">
+                      {step.voicing.symbol}
+                    </span>
+                    <span
+                      className="rounded px-1 text-[9px] uppercase"
+                      style={{
+                        backgroundColor: "var(--studio-surface)",
+                        color: "var(--studio-ink-muted)",
+                      }}
+                    >
+                      {step.voicing.category}
+                    </span>
+                  </div>
+                  <span
+                    className="font-mono text-[10px]"
+                    style={{ color: "var(--studio-ink-muted)" }}
+                  >
+                    {step.voicing.positionLabel}
+                  </span>
+                  {stepRes ? (
+                    <span
+                      data-testid={`chord-step-result-${idx}`}
+                      className="font-mono text-[10px] font-semibold"
+                      style={{
+                        color: stepRes.matched
+                          ? "var(--studio-success)"
+                          : stepRes.gated
+                            ? "var(--studio-warning)"
+                            : "var(--studio-danger)",
+                      }}
+                    >
+                      {stepRes.matched
+                        ? `✓ ${stepRes.detectedSymbol} (${Math.round(stepRes.confidence * 100)}%)`
+                        : stepRes.gated
+                          ? `Gated: ${stepRes.gateReason}`
+                          : `Heard: ${stepRes.detectedSymbol ?? "—"}`}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Action buttons */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="chord-record-btn"
+              disabled={busy}
+              onClick={() => void handleToggleLiveRecord()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-semibold disabled:opacity-50"
+              style={{
+                backgroundColor: isRecordingLive
+                  ? "var(--studio-danger)"
+                  : "var(--studio-primary)",
+                color: isRecordingLive ? "#fff" : "var(--studio-primary-fg)",
+              }}
+            >
+              {isRecordingLive ? (
+                <Square aria-hidden="true" className="h-3.5 w-3.5" />
+              ) : (
+                <Mic aria-hidden="true" className="h-3.5 w-3.5" />
+              )}
+              <span>{isRecordingLive ? "Stop & Score DI" : "Record Clean DI"}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="chord-run-clean-btn"
+              disabled={busy}
+              onClick={() =>
+                void scoreSamplesForTab(
+                  "chord_vocabulary",
+                  synthesizeChordVocabularyDrillTake(chordConfig, "clean", 44100),
+                  44100,
+                  0,
+                )
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--studio-accent-soft)",
+                border: "1px solid var(--studio-accent)",
+                color: "var(--studio-accent)",
+              }}
+            >
+              <span>Run Clean DI Voicings</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="chord-run-distorted-btn"
+              disabled={busy}
+              onClick={() =>
+                void scoreSamplesForTab(
+                  "chord_vocabulary",
+                  synthesizeChordVocabularyDrillTake(
+                    chordConfig,
+                    "distorted",
+                    44100,
+                  ),
+                  44100,
+                  0,
+                )
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink-secondary)",
+              }}
+            >
+              <span>Test Distortion Gate</span>
+            </button>
+
+            <label
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+              style={{
+                backgroundColor: "var(--studio-rail)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink-secondary)",
+              }}
+            >
+              <Upload aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Score WAV</span>
+              <input
+                type="file"
+                accept=".wav,audio/wav"
+                data-testid="chord-wav-upload"
+                onChange={(e) => void handleWavUpload(e)}
+                className="sr-only"
+              />
+            </label>
+          </div>
+
+          {chordEval ? (
+            <TakeSummaryCard
+              title={`Fusion Chord Vocabulary — ${chordPlan.label}`}
+              subtitle={`${chordEval.matchedCount}/${chordPlan.steps.length} voicings matched · Mean chord-tone coverage ${chordEval.meanChordToneCoverage}%${chordEval.gatedCount > 0 ? ` · ${chordEval.gatedCount} confidence-gated` : ""}`}
+              summary={chordEval.scoring}
+              persistedAttemptId={lastPersistedIds.chord_vocabulary}
               saving={savingAttempt}
               compactTable
             />

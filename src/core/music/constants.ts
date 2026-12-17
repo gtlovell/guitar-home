@@ -7,7 +7,7 @@
 export const STANDARD_GUITAR_TUNING: readonly number[] = [40, 45, 50, 55, 59, 64] as const;
 
 export const MIN_GUITAR_STRING = 1;
-export const MAX_GUITAR_STRING = 6;
+export const MAX_GUITAR_STRING = 8;
 export const MIN_FRET = 0;
 export const MAX_FRET = 24;
 export const MIN_MIDI_PITCH = 0;

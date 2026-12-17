@@ -30,7 +30,7 @@ test.describe("Guitar Home Studio Shell (M0)", () => {
       aiPolicy: { allowedProviders: string[] };
     };
     expect(body.ok).toBe(true);
-    expect(body.database.migrationVersion).toBe(1);
+    expect(body.database.migrationVersion).toBe(2);
     expect(body.database.entityCount).toBe(21);
     expect(body.database.expectedEntityCount).toBe(21);
     expect(body.aiPolicy.allowedProviders).not.toContain("anthropic");

@@ -20,11 +20,15 @@ export interface TuningPreset {
 }
 
 export const GUITAR_TUNING_PRESETS: readonly TuningPreset[] = [
-  { id: "standard", label: "Standard (E A D G B e)", tuning: [40, 45, 50, 55, 59, 64] },
-  { id: "drop-d", label: "Drop D (D A D G B e)", tuning: [38, 45, 50, 55, 59, 64] },
-  { id: "eb-standard", label: "Eb Standard (Eb Ab Db Gb Bb eb)", tuning: [39, 44, 49, 54, 58, 63] },
-  { id: "d-standard", label: "D Standard (D G C F A d)", tuning: [38, 43, 48, 53, 57, 62] },
-  { id: "dadgad", label: "DADGAD (D A D G A d)", tuning: [38, 45, 50, 55, 57, 62] },
+  { id: "standard", label: "6-Str Standard (E A D G B e)", tuning: [40, 45, 50, 55, 59, 64] },
+  { id: "drop-d", label: "6-Str Drop D (D A D G B e)", tuning: [38, 45, 50, 55, 59, 64] },
+  { id: "eb-standard", label: "6-Str Eb Standard (Eb Ab Db Gb Bb eb)", tuning: [39, 44, 49, 54, 58, 63] },
+  { id: "d-standard", label: "6-Str D Standard (D G C F A d)", tuning: [38, 43, 48, 53, 57, 62] },
+  { id: "dadgad", label: "6-Str DADGAD (D A D G A d)", tuning: [38, 45, 50, 55, 57, 62] },
+  { id: "bass-4", label: "4-Str Bass Standard (E A D G)", tuning: [28, 33, 38, 43] },
+  { id: "bass-5", label: "5-Str Bass Standard (B E A D G)", tuning: [23, 28, 33, 38, 43] },
+  { id: "guitar-7", label: "7-Str Standard (B E A D G B e)", tuning: [35, 40, 45, 50, 55, 59, 64] },
+  { id: "guitar-8", label: "8-Str Standard (F# B E A D G B e)", tuning: [30, 35, 40, 45, 50, 55, 59, 64] },
 ] as const;
 
 export interface FretPositionCandidate {

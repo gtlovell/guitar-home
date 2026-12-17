@@ -111,7 +111,7 @@ export const LessonSchema = z.object({
 export type Lesson = z.infer<typeof LessonSchema>;
 
 // 7. Tab
-export const TabFormatSchema = z.enum(["internal", "gp", "musicxml"]);
+export const TabFormatSchema = z.enum(["internal", "gp", "musicxml", "ascii"]);
 export const TabSchema = z.object({
   id: z.string().min(1),
   format: TabFormatSchema,
@@ -179,6 +179,7 @@ export const DrillTypeSchema = z.enum([
   "legato",
   "timing",
   "rhythm",
+  "chord_vocabulary",
   "call_response",
   "ear",
 ]);

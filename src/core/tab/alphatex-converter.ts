@@ -124,13 +124,20 @@ function formatNoteEffects(
 
   if (note.techniques.includes("bend")) {
     // alphaTab bend values are in quarter-tones (2 = half step, 4 = whole step, 6 = 1.5 steps)
-    const semitones = note.bendSemitones ?? 2;
-    const quarterTones = Math.max(1, Math.min(12, Math.round(semitones * 2)));
-    props.push(`b (0 ${quarterTones} ${quarterTones})`);
+    if (note.bendCurve && note.bendCurve.length >= 2) {
+      const qValues = note.bendCurve.map((pt) =>
+        Math.max(0, Math.min(12, Math.round(pt.semitones * 2))),
+      );
+      props.push(`b (${qValues.join(" ")})`);
+    } else {
+      const semitones = note.bendSemitones ?? 2;
+      const quarterTones = Math.max(1, Math.min(12, Math.round(semitones * 2)));
+      props.push(`b (0 ${quarterTones} ${quarterTones})`);
+    }
   }
 
   if (note.techniques.includes("vibrato")) {
-    props.push("v");
+    props.push(note.vibratoStyle === "wide" ? "vw" : "v");
   }
 
   if (
@@ -142,7 +149,19 @@ function formatNoteEffects(
   }
 
   if (note.techniques.includes("slide")) {
-    props.push("sl");
+    if (note.slideType === "shift") {
+      props.push("ss");
+    } else if (note.slideType === "into_from_below") {
+      props.push("sib");
+    } else if (note.slideType === "into_from_above") {
+      props.push("sia");
+    } else if (note.slideType === "out_down") {
+      props.push("sod");
+    } else if (note.slideType === "out_up") {
+      props.push("sou");
+    } else {
+      props.push("sl");
+    }
   }
 
   if (note.techniques.includes("palm_mute")) {
@@ -165,6 +184,7 @@ function formatBeatEffects(options: {
   dotted: boolean;
   rightFinger?: LessonNote["rightFinger"];
   grace?: boolean;
+  graceType?: LessonNote["graceType"];
   cueText?: string | null;
   uncertain?: boolean;
 }): string {
@@ -173,7 +193,7 @@ function formatBeatEffects(options: {
     props.push("d");
   }
   if (options.grace) {
-    props.push("gr");
+    props.push(options.graceType === "on_beat" ? "gr ob" : "gr");
   }
   if (options.rightFinger === "down") {
     props.push("sd");
@@ -378,6 +398,7 @@ export function lessonToAlphaTex(
         const noteDurationParts = decomposeDurationBeats(desiredDuration);
         const primaryPart = noteDurationParts[0]!;
         const hasGrace = slotNotes.some((n) => n.techniques.includes("grace"));
+        const primaryGraceType = slotNotes.find((n) => n.graceType)?.graceType;
         const primaryRightFinger = slotNotes.find((n) => n.rightFinger)?.rightFinger;
         const slotUncertain = slotNotes.some((n) => isNoteUncertain(n));
 
@@ -385,6 +406,7 @@ export function lessonToAlphaTex(
           dotted: primaryPart.dotted,
           rightFinger: primaryRightFinger,
           grace: hasGrace,
+          graceType: primaryGraceType,
           cueText: !cuePlaced ? cueText : null,
           uncertain: slotUncertain,
         });

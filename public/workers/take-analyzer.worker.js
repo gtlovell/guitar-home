@@ -893,6 +893,1339 @@
     };
   }
 
+  // src/core/analysis/articulation-classifier.ts
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+  function computeRmsRange(samples, startIdx, endIdx) {
+    const lo = Math.max(0, startIdx);
+    const hi = Math.min(samples.length, endIdx);
+    if (hi <= lo) return 0;
+    let sumSq = 0;
+    for (let i = lo; i < hi; i += 1) {
+      const x = samples[i] ?? 0;
+      sumSq += x * x;
+    }
+    return Math.sqrt(sumSq / (hi - lo));
+  }
+  function computeSpectralStats(samples, startIdx, sampleRate, fftSize = 512) {
+    const fft = new Radix2Fft(fftSize);
+    const win = createHannWindow(fftSize);
+    const buf = new Float32Array(fftSize);
+    const real = new Float32Array(fftSize);
+    const imag = new Float32Array(fftSize);
+    const binCount = (fftSize >> 1) + 1;
+    const mag = new Float32Array(binCount);
+    for (let i = 0; i < fftSize; i += 1) {
+      const idx = startIdx + i;
+      buf[i] = idx >= 0 && idx < samples.length ? samples[idx] ?? 0 : 0;
+    }
+    fft.computeMagnitudeSpectrum(buf, win, real, imag, mag);
+    const binHz = sampleRate / fftSize;
+    let totalMag = 0;
+    let weightedFreq = 0;
+    let totalEnergy = 0;
+    let hfEnergy = 0;
+    for (let b = 1; b < binCount; b += 1) {
+      const f = b * binHz;
+      const m = mag[b] ?? 0;
+      const e = m * m;
+      totalMag += m;
+      weightedFreq += f * m;
+      totalEnergy += e;
+      if (f >= 2e3 && f <= 8500) {
+        hfEnergy += e;
+      }
+    }
+    return {
+      hfRatio: totalEnergy > 1e-12 ? hfEnergy / totalEnergy : 0,
+      centroidHz: totalMag > 1e-9 ? weightedFreq / totalMag : 0
+    };
+  }
+  function classifyNoteTransient(samples, sampleRate, params) {
+    const onsetSample = Math.max(0, Math.round(params.startTimeSec * sampleRate));
+    const endSample = Math.min(
+      samples.length,
+      Math.max(onsetSample + 128, Math.round(params.endTimeSec * sampleRate))
+    );
+    const noteLenSamples = Math.max(128, endSample - onsetSample);
+    const preStart = onsetSample - Math.round(0.018 * sampleRate);
+    const preEnd = onsetSample - Math.round(2e-3 * sampleRate);
+    const postStart = onsetSample + Math.round(2e-3 * sampleRate);
+    const postEnd = Math.min(endSample, onsetSample + Math.round(0.032 * sampleRate));
+    const preRms = computeRmsRange(samples, preStart, preEnd);
+    const postRms = computeRmsRange(samples, postStart, postEnd);
+    const preOnsetContinuity = postRms > 1e-6 ? clamp(preRms / postRms, 0, 2) : 0;
+    const attackJumpDb = postRms > 1e-6 ? 20 * Math.log10((postRms + 1e-6) / (preRms + 1e-6)) : 0;
+    const attackSpec = computeSpectralStats(samples, onsetSample, sampleRate, 512);
+    const bodyOffset = Math.min(
+      Math.max(onsetSample, endSample - 512),
+      onsetSample + Math.round(0.022 * sampleRate)
+    );
+    const bodySpec = computeSpectralStats(samples, bodyOffset, sampleRate, 512);
+    const hfBurstRatio = attackSpec.hfRatio / Math.max(0.02, bodySpec.hfRatio + 0.02);
+    const envWin = Math.max(32, Math.round(6e-3 * sampleRate));
+    let peakEnv = 0;
+    let peakRelSample = 0;
+    const maxScanSamples = Math.min(noteLenSamples, Math.round(0.35 * sampleRate));
+    for (let offset = 0; offset + envWin <= maxScanSamples; offset += envWin) {
+      const e = computeRmsRange(
+        samples,
+        onsetSample + offset,
+        onsetSample + offset + envWin
+      );
+      if (e > peakEnv) {
+        peakEnv = e;
+        peakRelSample = offset;
+      }
+    }
+    let decaySamples = maxScanSamples - peakRelSample;
+    const decayThresh = peakEnv * 0.25;
+    if (peakEnv > 1e-6) {
+      for (let offset = peakRelSample + envWin; offset + envWin <= maxScanSamples; offset += envWin) {
+        const e = computeRmsRange(
+          samples,
+          onsetSample + offset,
+          onsetSample + offset + envWin
+        );
+        if (e <= decayThresh) {
+          decaySamples = offset - peakRelSample;
+          break;
+        }
+      }
+    }
+    const decayTimeMs = decaySamples / sampleRate * 1e3;
+    const harmonicity = clamp(params.pitchConfidence, 0, 1);
+    const features = {
+      hfBurstRatio: Number(hfBurstRatio.toFixed(3)),
+      preOnsetContinuity: Number(preOnsetContinuity.toFixed(3)),
+      decayTimeMs: Number(decayTimeMs.toFixed(1)),
+      spectralCentroidHz: Number(bodySpec.centroidHz.toFixed(1)),
+      harmonicity: Number(harmonicity.toFixed(3)),
+      attackJumpDb: Number(attackJumpDb.toFixed(2))
+    };
+    if (harmonicity < 0.5 && decayTimeMs <= 95 && params.contourArticulation === "picked") {
+      const conf = clamp(
+        0.65 + (0.5 - harmonicity) * 0.5 + (decayTimeMs < 65 ? 0.12 : 0),
+        0.55,
+        0.98
+      );
+      return {
+        articulationClass: "ghost_chuck",
+        confidence: Number(conf.toFixed(3)),
+        features
+      };
+    }
+    if (params.contourArticulation === "picked" && harmonicity >= 0.45 && decayTimeMs <= 145 && bodySpec.centroidHz < 1050 && params.endTimeSec - params.startTimeSec < 0.28) {
+      const conf = clamp(
+        0.64 + (145 - decayTimeMs) / 400 + (1050 - bodySpec.centroidHz) / 3e3,
+        0.58,
+        0.96
+      );
+      return {
+        articulationClass: "palm_mute",
+        confidence: Number(conf.toFixed(3)),
+        features
+      };
+    }
+    const hasLegatoContour = params.contourArticulation === "hammer_on" || params.contourArticulation === "pull_off";
+    const hasLegatoAcoustics = preOnsetContinuity >= 0.48 && attackJumpDb < 5.5 && hfBurstRatio < 1.35;
+    if (hasLegatoContour) {
+      const conf = hasLegatoAcoustics ? 0.92 : 0.78;
+      return {
+        articulationClass: params.contourArticulation,
+        confidence: Number(conf.toFixed(3)),
+        features
+      };
+    }
+    if (hasLegatoAcoustics && params.prevMidi !== null && params.prevMidi !== void 0 && params.currentMidi !== null && params.currentMidi !== void 0 && Math.abs(params.currentMidi - params.prevMidi) >= 1 && Math.abs(params.currentMidi - params.prevMidi) <= 6) {
+      const inferred = params.currentMidi > params.prevMidi ? "hammer_on" : "pull_off";
+      return {
+        articulationClass: inferred,
+        confidence: 0.76,
+        features
+      };
+    }
+    const pickConf = clamp(
+      0.72 + (attackJumpDb > 8 ? 0.14 : 0.04) + (hfBurstRatio > 1.2 ? 0.08 : 0),
+      0.6,
+      0.98
+    );
+    return {
+      articulationClass: "picked",
+      confidence: Number(pickConf.toFixed(3)),
+      features
+    };
+  }
+
+  // src/core/theory/chords.ts
+  var PITCH_CLASS_NAMES_SHARP = [
+    "C",
+    "C#",
+    "D",
+    "D#",
+    "E",
+    "F",
+    "F#",
+    "G",
+    "G#",
+    "A",
+    "A#",
+    "B"
+  ];
+  var PITCH_CLASS_NAMES_FLAT = [
+    "C",
+    "Db",
+    "D",
+    "Eb",
+    "E",
+    "F",
+    "Gb",
+    "G",
+    "Ab",
+    "A",
+    "Bb",
+    "B"
+  ];
+  var NOTE_LETTER_TO_PC = {
+    C: 0,
+    D: 2,
+    E: 4,
+    F: 5,
+    G: 7,
+    A: 9,
+    B: 11
+  };
+  var SCALE_DEFINITIONS = {
+    ionian: {
+      id: "ionian",
+      name: "Ionian (Major)",
+      intervals: [0, 2, 4, 5, 7, 9, 11],
+      pentatonicIntervals: [0, 2, 4, 7, 9],
+      blueNoteInterval: 3
+    },
+    dorian: {
+      id: "dorian",
+      name: "Dorian",
+      intervals: [0, 2, 3, 5, 7, 9, 10],
+      pentatonicIntervals: [0, 3, 5, 7, 10],
+      blueNoteInterval: 6
+    },
+    phrygian: {
+      id: "phrygian",
+      name: "Phrygian",
+      intervals: [0, 1, 3, 5, 7, 8, 10],
+      pentatonicIntervals: [0, 3, 5, 7, 10],
+      blueNoteInterval: 6
+    },
+    lydian: {
+      id: "lydian",
+      name: "Lydian",
+      intervals: [0, 2, 4, 6, 7, 9, 11],
+      pentatonicIntervals: [0, 2, 4, 7, 9],
+      blueNoteInterval: 6
+    },
+    mixolydian: {
+      id: "mixolydian",
+      name: "Mixolydian",
+      intervals: [0, 2, 4, 5, 7, 9, 10],
+      pentatonicIntervals: [0, 2, 4, 7, 9],
+      blueNoteInterval: 6
+    },
+    aeolian: {
+      id: "aeolian",
+      name: "Aeolian (Natural Minor)",
+      intervals: [0, 2, 3, 5, 7, 8, 10],
+      pentatonicIntervals: [0, 3, 5, 7, 10],
+      blueNoteInterval: 6
+    },
+    locrian: {
+      id: "locrian",
+      name: "Locrian",
+      intervals: [0, 1, 3, 5, 6, 8, 10],
+      pentatonicIntervals: [0, 3, 5, 6, 10],
+      blueNoteInterval: 6
+    },
+    locrian_nat2: {
+      id: "locrian_nat2",
+      name: "Locrian \u266E2",
+      intervals: [0, 2, 3, 5, 6, 8, 10],
+      pentatonicIntervals: [0, 3, 5, 6, 10],
+      blueNoteInterval: 6
+    },
+    lydian_dominant: {
+      id: "lydian_dominant",
+      name: "Lydian Dominant",
+      intervals: [0, 2, 4, 6, 7, 9, 10],
+      pentatonicIntervals: [0, 2, 4, 7, 9],
+      blueNoteInterval: 6
+    },
+    altered: {
+      id: "altered",
+      name: "Altered (Super Locrian)",
+      intervals: [0, 1, 3, 4, 6, 8, 10],
+      pentatonicIntervals: [0, 3, 6, 8, 10],
+      blueNoteInterval: 6
+    },
+    phrygian_dominant: {
+      id: "phrygian_dominant",
+      name: "Phrygian Dominant",
+      intervals: [0, 1, 4, 5, 7, 8, 10],
+      pentatonicIntervals: [0, 4, 5, 7, 10],
+      blueNoteInterval: 6
+    },
+    melodic_minor: {
+      id: "melodic_minor",
+      name: "Melodic Minor",
+      intervals: [0, 2, 3, 5, 7, 9, 11],
+      pentatonicIntervals: [0, 2, 3, 7, 9],
+      blueNoteInterval: 6
+    },
+    harmonic_minor: {
+      id: "harmonic_minor",
+      name: "Harmonic Minor",
+      intervals: [0, 2, 3, 5, 7, 8, 11],
+      pentatonicIntervals: [0, 3, 5, 7, 8],
+      blueNoteInterval: 6
+    },
+    diminished_hw: {
+      id: "diminished_hw",
+      name: "Half-Whole Diminished",
+      intervals: [0, 1, 3, 4, 6, 7, 9, 10],
+      pentatonicIntervals: [0, 3, 6, 9, 10],
+      blueNoteInterval: 6
+    },
+    diminished_wh: {
+      id: "diminished_wh",
+      name: "Whole-Half Diminished",
+      intervals: [0, 2, 3, 5, 6, 8, 9, 11],
+      pentatonicIntervals: [0, 3, 6, 9, 11],
+      blueNoteInterval: 6
+    },
+    whole_tone: {
+      id: "whole_tone",
+      name: "Whole Tone",
+      intervals: [0, 2, 4, 6, 8, 10],
+      pentatonicIntervals: [0, 2, 4, 8, 10],
+      blueNoteInterval: 6
+    },
+    major_pentatonic: {
+      id: "major_pentatonic",
+      name: "Major Pentatonic",
+      intervals: [0, 2, 4, 7, 9],
+      pentatonicIntervals: [0, 2, 4, 7, 9],
+      blueNoteInterval: 3
+    },
+    minor_pentatonic: {
+      id: "minor_pentatonic",
+      name: "Minor Pentatonic",
+      intervals: [0, 3, 5, 7, 10],
+      pentatonicIntervals: [0, 3, 5, 7, 10],
+      blueNoteInterval: 6
+    },
+    blues: {
+      id: "blues",
+      name: "Minor Blues",
+      intervals: [0, 3, 5, 6, 7, 10],
+      pentatonicIntervals: [0, 3, 5, 7, 10],
+      blueNoteInterval: 6
+    }
+  };
+  function mod12(n) {
+    return (n % 12 + 12) % 12;
+  }
+  function pitchClassToName(pc, preferFlats = false) {
+    const idx = mod12(pc);
+    return preferFlats ? PITCH_CLASS_NAMES_FLAT[idx] : PITCH_CLASS_NAMES_SHARP[idx];
+  }
+  function parseNoteNameToPitchClass(note) {
+    const cleaned = note.trim().replace(/♭/g, "b").replace(/♯/g, "#");
+    const match = /^([A-Ga-g])(bb|##|b|#)?$/.exec(cleaned);
+    if (!match) return null;
+    const base = NOTE_LETTER_TO_PC[match[1].toUpperCase()];
+    if (base === void 0) return null;
+    const acc = match[2] ?? "";
+    let delta = 0;
+    if (acc === "#") delta = 1;
+    else if (acc === "b") delta = -1;
+    else if (acc === "##") delta = 2;
+    else if (acc === "bb") delta = -2;
+    return mod12(base + delta);
+  }
+  function makeScaleSuggestion(rootPitchClass, scaleId, reason) {
+    const def = SCALE_DEFINITIONS[scaleId];
+    return {
+      id: scaleId,
+      name: def.name,
+      rootPitchClass,
+      pitchClasses: def.intervals.map((iv) => mod12(rootPitchClass + iv)),
+      pentatonicPitchClasses: def.pentatonicIntervals.map(
+        (iv) => mod12(rootPitchClass + iv)
+      ),
+      blueNotePitchClass: mod12(rootPitchClass + def.blueNoteInterval),
+      reason
+    };
+  }
+  function normalizeChordInput(raw) {
+    return raw.trim().replace(/\s+/g, "").replace(/♭/g, "b").replace(/♯/g, "#").replace(/Δ/g, "maj").replace(/△/g, "maj").replace(/ø7?/g, "m7b5").replace(/Ø7?/g, "m7b5").replace(/°/g, "dim").replace(/º/g, "dim");
+  }
+  function parseChordSymbol(rawSymbol) {
+    const original = rawSymbol.trim();
+    if (!original) {
+      throw new Error("Chord symbol cannot be empty");
+    }
+    const normalized = normalizeChordInput(original);
+    let chordBody = normalized;
+    let bassText = null;
+    let bassPitchClass = null;
+    const slashIdx = normalized.lastIndexOf("/");
+    if (slashIdx > 0) {
+      const candidateBass = normalized.slice(slashIdx + 1);
+      const parsedBass = parseNoteNameToPitchClass(candidateBass);
+      if (parsedBass !== null) {
+        bassText = candidateBass[0].toUpperCase() + candidateBass.slice(1);
+        bassPitchClass = parsedBass;
+        chordBody = normalized.slice(0, slashIdx);
+      }
+    }
+    const rootMatch = /^([A-Ga-g])(b|#)?(.*)$/.exec(chordBody);
+    if (!rootMatch) {
+      throw new Error(`Invalid chord symbol: "${rawSymbol}"`);
+    }
+    const rootLetter = rootMatch[1].toUpperCase();
+    const rootAcc = rootMatch[2] ?? "";
+    const root = `${rootLetter}${rootAcc}`;
+    const rootPitchClass = parseNoteNameToPitchClass(root);
+    if (rootPitchClass === null) {
+      throw new Error(`Invalid chord root in "${rawSymbol}"`);
+    }
+    const suffix = rootMatch[3] ?? "";
+    if (/[^A-Za-z0-9#b+\-(),/]/.test(suffix)) {
+      throw new Error(`Unsupported token in chord symbol: "${rawSymbol}"`);
+    }
+    let third = {
+      semitones: 4,
+      label: "3"
+    };
+    let fifth = {
+      semitones: 7,
+      label: "5"
+    };
+    let seventh = null;
+    const extensions = /* @__PURE__ */ new Map();
+    let quality = "major";
+    let isAltered = false;
+    let hasSharp11 = false;
+    let hasNatural13 = false;
+    let hasFlat13 = false;
+    let hasFlat9 = false;
+    let hasSharp9 = false;
+    let isMinorMajor = false;
+    let rest = suffix;
+    const minorMajMatch = /^(?:min|m|-)\(?maj(7|9|11|13)?\)?/i.exec(rest);
+    if (minorMajMatch) {
+      quality = "minor";
+      isMinorMajor = true;
+      third = { semitones: 3, label: "b3" };
+      seventh = { semitones: 11, label: "7" };
+      const extNum = minorMajMatch[1];
+      if (extNum === "9" || extNum === "11" || extNum === "13") {
+        extensions.set("9", { semitones: 14, label: "9" });
+      }
+      if (extNum === "11" || extNum === "13") {
+        extensions.set("11", { semitones: 17, label: "11" });
+      }
+      if (extNum === "13") {
+        extensions.set("13", { semitones: 21, label: "13" });
+        hasNatural13 = true;
+      }
+      rest = rest.slice(minorMajMatch[0].length);
+    } else if (/^5$/.test(rest)) {
+      quality = "power";
+      third = null;
+      rest = "";
+    } else if (/^dim7/i.test(rest)) {
+      quality = "diminished";
+      third = { semitones: 3, label: "b3" };
+      fifth = { semitones: 6, label: "b5" };
+      seventh = { semitones: 9, label: "bb7" };
+      rest = rest.slice(4);
+    } else if (/^dim/i.test(rest)) {
+      quality = "diminished";
+      third = { semitones: 3, label: "b3" };
+      fifth = { semitones: 6, label: "b5" };
+      rest = rest.slice(3);
+    } else if (/^(?:aug|\+)/i.test(rest)) {
+      const m = /^(?:aug|\+)/i.exec(rest);
+      quality = "augmented";
+      fifth = { semitones: 8, label: "#5" };
+      rest = rest.slice(m[0].length);
+    } else if (/^(?:maj|M)(?!in)/.test(rest)) {
+      const m = /^(?:maj|M)/.exec(rest);
+      quality = "major";
+      rest = rest.slice(m[0].length);
+      const majNum = /^(7|9|11|13)/.exec(rest);
+      if (majNum) {
+        seventh = { semitones: 11, label: "7" };
+        if (majNum[1] === "9" || majNum[1] === "11" || majNum[1] === "13") {
+          extensions.set("9", { semitones: 14, label: "9" });
+        }
+        if (majNum[1] === "11") {
+          extensions.set("11", { semitones: 17, label: "11" });
+        }
+        if (majNum[1] === "13") {
+          extensions.set("13", { semitones: 21, label: "13" });
+          hasNatural13 = true;
+        }
+        rest = rest.slice(majNum[0].length);
+      } else if (/^(?:maj|M)$/.test(suffix)) {
+      } else if (suffix.startsWith("maj") && rest.startsWith("#11")) {
+        seventh = { semitones: 11, label: "7" };
+      }
+    } else if (/^(?:min|m|-)/.test(rest)) {
+      const m = /^(?:min|m|-)/.exec(rest);
+      quality = "minor";
+      third = { semitones: 3, label: "b3" };
+      rest = rest.slice(m[0].length);
+    }
+    const sixNineMatch = /^(6\/9|69)/.exec(rest);
+    if (sixNineMatch) {
+      extensions.set("6", { semitones: 9, label: "6" });
+      extensions.set("9", { semitones: 14, label: "9" });
+      hasNatural13 = true;
+      rest = rest.slice(sixNineMatch[0].length);
+    } else if (/^6(?![0-9])/.test(rest)) {
+      extensions.set("6", { semitones: 9, label: "6" });
+      hasNatural13 = true;
+      rest = rest.slice(1);
+    }
+    const numExtMatch = /^(7|9|11|13)/.exec(rest);
+    if (numExtMatch) {
+      const num = numExtMatch[1];
+      if (quality === "major") {
+        quality = "dominant";
+      }
+      if (quality === "augmented") {
+        quality = "altered_dominant";
+        isAltered = true;
+      }
+      seventh = { semitones: 10, label: "b7" };
+      if (num === "9" || num === "11" || num === "13") {
+        extensions.set("9", { semitones: 14, label: "9" });
+      }
+      if (num === "11") {
+        extensions.set("11", { semitones: 17, label: "11" });
+      }
+      if (num === "13") {
+        extensions.set("13", { semitones: 21, label: "13" });
+        hasNatural13 = true;
+      }
+      rest = rest.slice(num.length);
+    }
+    if (/^2$/.test(rest)) {
+      extensions.set("9", { semitones: 14, label: "9" });
+      rest = "";
+    }
+    let modStr = rest.replace(/[(),]/g, "");
+    while (modStr.length > 0) {
+      let matched = false;
+      const patterns = [
+        [
+          /^maj(7|9|13)?/i,
+          (m) => {
+            seventh = { semitones: 11, label: "7" };
+            if (quality === "minor") isMinorMajor = true;
+            if (m[1] === "9" || m[1] === "13") {
+              extensions.set("9", { semitones: 14, label: "9" });
+            }
+            if (m[1] === "13") {
+              extensions.set("13", { semitones: 21, label: "13" });
+              hasNatural13 = true;
+            }
+          }
+        ],
+        [
+          /^sus(4|2)?/i,
+          (m) => {
+            const deg = m[1] ?? "4";
+            if (deg === "2") {
+              third = { semitones: 2, label: "2" };
+            } else {
+              third = { semitones: 5, label: "4" };
+            }
+            if (quality === "major") {
+              quality = "suspended";
+            }
+          }
+        ],
+        [
+          /^alt/i,
+          () => {
+            quality = "altered_dominant";
+            isAltered = true;
+            seventh = { semitones: 10, label: "b7" };
+            fifth = { semitones: 8, label: "#5" };
+            extensions.set("b9", { semitones: 13, label: "b9" });
+            extensions.set("#9", { semitones: 15, label: "#9" });
+            extensions.set("#11", { semitones: 18, label: "#11" });
+            extensions.set("b13", { semitones: 20, label: "b13" });
+            extensions.delete("9");
+            extensions.delete("13");
+            hasFlat9 = true;
+            hasSharp9 = true;
+            hasSharp11 = true;
+            hasFlat13 = true;
+          }
+        ],
+        [
+          /^add(2|4|6|9|11|13)/i,
+          (m) => {
+            const n = m[1];
+            if (n === "2" || n === "9") extensions.set("9", { semitones: 14, label: "9" });
+            else if (n === "4" || n === "11") extensions.set("11", { semitones: 17, label: "11" });
+            else if (n === "6" || n === "13") {
+              extensions.set("13", { semitones: 21, label: "13" });
+              hasNatural13 = true;
+            }
+          }
+        ],
+        [
+          /^b5/i,
+          () => {
+            fifth = { semitones: 6, label: "b5" };
+            if (quality === "minor" && seventh?.semitones === 10) {
+              quality = "half_diminished";
+            } else if (quality === "dominant") {
+              isAltered = true;
+            }
+          }
+        ],
+        [
+          /^(?:#5|\+5|\+)/i,
+          () => {
+            fifth = { semitones: 8, label: "#5" };
+            if (quality === "dominant") {
+              quality = "altered_dominant";
+              isAltered = true;
+            }
+          }
+        ],
+        [
+          /^b9/i,
+          () => {
+            extensions.delete("9");
+            extensions.set("b9", { semitones: 13, label: "b9" });
+            hasFlat9 = true;
+            if (quality === "dominant") isAltered = true;
+          }
+        ],
+        [
+          /^#9/i,
+          () => {
+            extensions.delete("9");
+            extensions.set("#9", { semitones: 15, label: "#9" });
+            hasSharp9 = true;
+            if (quality === "dominant") isAltered = true;
+          }
+        ],
+        [
+          /^#11/i,
+          () => {
+            extensions.delete("11");
+            extensions.set("#11", { semitones: 18, label: "#11" });
+            hasSharp11 = true;
+          }
+        ],
+        [
+          /^b13/i,
+          () => {
+            extensions.delete("13");
+            extensions.set("b13", { semitones: 20, label: "b13" });
+            hasFlat13 = true;
+            if (quality === "dominant") isAltered = true;
+          }
+        ],
+        [
+          /^13/,
+          () => {
+            extensions.set("13", { semitones: 21, label: "13" });
+            hasNatural13 = true;
+          }
+        ],
+        [
+          /^11/,
+          () => {
+            extensions.set("11", { semitones: 17, label: "11" });
+          }
+        ],
+        [
+          /^9/,
+          () => {
+            extensions.set("9", { semitones: 14, label: "9" });
+          }
+        ],
+        [
+          /^(?:no|omit)(3|5)/i,
+          (m) => {
+            if (m[1] === "3") third = null;
+            if (m[1] === "5") fifth = null;
+          }
+        ]
+      ];
+      for (const [re, handler] of patterns) {
+        const m = re.exec(modStr);
+        if (m) {
+          handler(m);
+          modStr = modStr.slice(m[0].length);
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        throw new Error(
+          `Unrecognized modifier "${modStr}" in chord symbol "${rawSymbol}"`
+        );
+      }
+    }
+    if (quality === "dominant" && (hasFlat13 || hasFlat9 && hasSharp9 || fifth?.semitones === 8)) {
+      quality = "altered_dominant";
+      isAltered = true;
+    }
+    const degrees = [
+      {
+        semitones: 0,
+        pitchClass: rootPitchClass,
+        degreeLabel: "R",
+        role: "root"
+      }
+    ];
+    if (third) {
+      degrees.push({
+        semitones: third.semitones,
+        pitchClass: mod12(rootPitchClass + third.semitones),
+        degreeLabel: third.label,
+        role: "third"
+      });
+    }
+    if (fifth) {
+      degrees.push({
+        semitones: fifth.semitones,
+        pitchClass: mod12(rootPitchClass + fifth.semitones),
+        degreeLabel: fifth.label,
+        role: "fifth"
+      });
+    }
+    if (seventh) {
+      degrees.push({
+        semitones: seventh.semitones,
+        pitchClass: mod12(rootPitchClass + seventh.semitones),
+        degreeLabel: seventh.label,
+        role: "seventh"
+      });
+    }
+    for (const ext of extensions.values()) {
+      degrees.push({
+        semitones: ext.semitones,
+        pitchClass: mod12(rootPitchClass + ext.semitones),
+        degreeLabel: ext.label,
+        role: ext.label === "6" && !seventh ? "seventh" : "extension"
+      });
+    }
+    const finalBassPc = bassPitchClass ?? rootPitchClass;
+    const isSlashChord = bassPitchClass !== null && bassPitchClass !== rootPitchClass;
+    const chordToneSet = /* @__PURE__ */ new Set();
+    const extensionSet = /* @__PURE__ */ new Set();
+    const allSet = /* @__PURE__ */ new Set();
+    const toneRoleMap = {};
+    for (const deg of degrees) {
+      allSet.add(deg.pitchClass);
+      if (deg.role === "extension") {
+        extensionSet.add(deg.pitchClass);
+      } else {
+        chordToneSet.add(deg.pitchClass);
+      }
+      if (!toneRoleMap[deg.pitchClass]) {
+        toneRoleMap[deg.pitchClass] = {
+          role: deg.role,
+          degreeLabel: deg.degreeLabel
+        };
+      }
+    }
+    if (isSlashChord) {
+      allSet.add(finalBassPc);
+      chordToneSet.add(finalBassPc);
+      if (!toneRoleMap[finalBassPc]) {
+        toneRoleMap[finalBassPc] = {
+          role: "bass",
+          degreeLabel: "Bass"
+        };
+      }
+    }
+    const compatibleScales = resolveCompatibleScales({
+      rootPitchClass,
+      quality,
+      isAltered,
+      hasSharp11,
+      hasNatural13,
+      hasFlat13,
+      hasFlat9,
+      hasSharp9,
+      isMinorMajor,
+      hasFlat5: fifth?.semitones === 6
+    });
+    return {
+      symbol: original,
+      root,
+      rootPitchClass,
+      bass: bassText,
+      bassPitchClass: finalBassPc,
+      quality,
+      degrees,
+      chordTonePitchClasses: Array.from(chordToneSet),
+      extensionPitchClasses: Array.from(extensionSet),
+      allPitchClasses: Array.from(allSet),
+      toneRoleMap,
+      compatibleScales,
+      isAltered,
+      isSlashChord
+    };
+  }
+  function resolveCompatibleScales(ctx) {
+    const r = ctx.rootPitchClass;
+    if (ctx.isMinorMajor) {
+      return [
+        makeScaleSuggestion(r, "melodic_minor", "Matches minor 3rd, major 7th, and natural 6th"),
+        makeScaleSuggestion(r, "harmonic_minor", "Dramatic b6 color over minor-major 7th")
+      ];
+    }
+    switch (ctx.quality) {
+      case "major":
+        if (ctx.hasSharp11) {
+          return [
+            makeScaleSuggestion(r, "lydian", "Highlights #11 fusion tension cleanly"),
+            makeScaleSuggestion(r, "major_pentatonic", "Open singing pentatonic over Lydian harmony")
+          ];
+        }
+        return [
+          makeScaleSuggestion(r, "ionian", "Primary major scale matching R, 3, 5, 7"),
+          makeScaleSuggestion(r, "lydian", "Modern fusion #11 color tone"),
+          makeScaleSuggestion(r, "major_pentatonic", "Clean melodic guide tones")
+        ];
+      case "minor":
+        return [
+          makeScaleSuggestion(r, "dorian", "Modern funk, jazz, and fusion natural-6 minor sound"),
+          makeScaleSuggestion(r, "minor_pentatonic", "Core guitar box vocabulary"),
+          makeScaleSuggestion(r, "blues", "Adds expressive b5 blue note"),
+          makeScaleSuggestion(r, "aeolian", "Natural minor with singing b6 tension")
+        ];
+      case "dominant":
+        if (ctx.hasSharp11 && !ctx.hasFlat9 && !ctx.hasSharp9) {
+          return [
+            makeScaleSuggestion(r, "lydian_dominant", "Matches dominant 7th + #11 + 13"),
+            makeScaleSuggestion(r, "mixolydian", "Classic dominant groove vocabulary"),
+            makeScaleSuggestion(r, "blues", "Bluesy b3/b5 tension against dominant 3rd")
+          ];
+        }
+        if ((ctx.hasFlat9 || ctx.hasSharp9) && ctx.hasNatural13) {
+          return [
+            makeScaleSuggestion(r, "diminished_hw", "Symmetrical half-whole fits 13b9 / 13#9 perfectly"),
+            makeScaleSuggestion(r, "altered", "Outside tension resolving into tonic"),
+            makeScaleSuggestion(r, "mixolydian", "Inside dominant chord tones")
+          ];
+        }
+        if (ctx.hasFlat9 || ctx.hasSharp9) {
+          return [
+            makeScaleSuggestion(r, "diminished_hw", "Matches b9/#9/#11/13 dominant tensions"),
+            makeScaleSuggestion(r, "phrygian_dominant", "Strong b9 dominant pull"),
+            makeScaleSuggestion(r, "altered", "Full altered dominant tension")
+          ];
+        }
+        return [
+          makeScaleSuggestion(r, "mixolydian", "Primary dominant 7th / 9th / 13th mode"),
+          makeScaleSuggestion(r, "lydian_dominant", "Modern fusion #11 dominant color"),
+          makeScaleSuggestion(r, "blues", "Classic blues/funk bends over dominant 7th"),
+          makeScaleSuggestion(r, "major_pentatonic", "Bright melodic dominant phrasing")
+        ];
+      case "altered_dominant":
+        return [
+          makeScaleSuggestion(r, "altered", "Contains b9, #9, #11/b5, and b13/#5 tensions"),
+          makeScaleSuggestion(r, "diminished_hw", "Symmetrical dominant tension vocabulary"),
+          makeScaleSuggestion(r, "phrygian_dominant", "Strong minor-resolution dominant color")
+        ];
+      case "half_diminished":
+        return [
+          makeScaleSuggestion(r, "locrian_nat2", "Jazz/fusion ii\xB0 choice with natural 9th"),
+          makeScaleSuggestion(r, "locrian", "Diatonic half-diminished mode"),
+          makeScaleSuggestion(r, "blues", "Bluesy b5 phrasing anchored on root")
+        ];
+      case "diminished":
+        return [
+          makeScaleSuggestion(r, "diminished_wh", "Symmetrical whole-half scale for dim7"),
+          makeScaleSuggestion(r, "diminished_hw", "Dominant-function diminished alternative")
+        ];
+      case "augmented":
+        return [
+          makeScaleSuggestion(r, "whole_tone", "Symmetrical augmented triad & #5 harmony"),
+          makeScaleSuggestion(r, "altered", "Altered dominant #5 resolution")
+        ];
+      case "suspended":
+        return [
+          makeScaleSuggestion(r, "mixolydian", "Natural 4th & b7 fit sus4/9sus4/13sus4 cleanly"),
+          makeScaleSuggestion(r, "dorian", "Smooth modal sus vamp option"),
+          makeScaleSuggestion(r, "major_pentatonic", "Open suspended voicing vocabulary")
+        ];
+      case "power":
+        return [
+          makeScaleSuggestion(r, "minor_pentatonic", "Classic rock/blues power-chord soloing"),
+          makeScaleSuggestion(r, "dorian", "Modal rock phrasing"),
+          makeScaleSuggestion(r, "blues", "Adds gritty b5 bends")
+        ];
+    }
+  }
+
+  // src/core/analysis/polyphonic-chord-detector.ts
+  var DEFAULT_FUSION_VOCABULARY_TEMPLATES = [
+    // Standard & fusion roots across all 12 pitch classes (built lazily)
+    "maj7#11",
+    "m9",
+    "13",
+    "9sus4",
+    "7sus4",
+    "sus4",
+    "maj7",
+    "maj9",
+    "m7",
+    "7",
+    "9",
+    "m11",
+    "m7b5",
+    "7#9",
+    "6/9",
+    "",
+    "m"
+  ];
+  var COMMON_SLASH_CHORDS = [
+    "Fmaj7/G",
+    "G/A",
+    "D/F#",
+    "Cadd9/E",
+    "C/E",
+    "G/B",
+    "Am7/G",
+    "Dm7/G",
+    "Em7/A",
+    "Cmaj7/G",
+    "F/G",
+    "Bb/C",
+    "Eb/F",
+    "Ab/Bb",
+    "A/B",
+    "E/G#",
+    "Dmaj7/A",
+    "Gmaj7/D"
+  ];
+  var cachedDefaultParsedChords = null;
+  function getDefaultTemplateChords() {
+    if (cachedDefaultParsedChords) return cachedDefaultParsedChords;
+    const list = [];
+    for (let pc = 0; pc < 12; pc += 1) {
+      const rootName = pitchClassToName(pc, pc === 1 || pc === 3 || pc === 8 || pc === 10);
+      for (const suffix of DEFAULT_FUSION_VOCABULARY_TEMPLATES) {
+        try {
+          list.push(parseChordSymbol(`${rootName}${suffix}`));
+        } catch {
+        }
+      }
+    }
+    for (const slash of COMMON_SLASH_CHORDS) {
+      try {
+        list.push(parseChordSymbol(slash));
+      } catch {
+      }
+    }
+    cachedDefaultParsedChords = list;
+    return list;
+  }
+  function clamp2(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+  function midiToHz(midi) {
+    return 440 * Math.pow(2, (midi - 69) / 12);
+  }
+  function sampleSpectrumAtHz(mag, freqHz, binHz) {
+    const exactBin = freqHz / binHz;
+    const halfSemiHz = freqHz * 0.0185;
+    const radiusBins = Math.min(1, halfSemiHz / binHz);
+    const lo = Math.max(1, Math.floor(exactBin - radiusBins));
+    const hi = Math.min(mag.length - 1, Math.ceil(exactBin + radiusBins));
+    const fIdx = Math.max(1, Math.min(mag.length - 2, Math.floor(exactBin)));
+    const frac = Math.max(0, Math.min(1, exactBin - fIdx));
+    let peak = (mag[fIdx] ?? 0) * (1 - frac) + (mag[fIdx + 1] ?? 0) * frac;
+    for (let b = lo; b <= hi; b += 1) {
+      const distHz = Math.abs(b * binHz - freqHz);
+      if (distHz <= halfSemiHz) {
+        const v = mag[b] ?? 0;
+        if (v > peak) peak = v;
+      }
+    }
+    return peak;
+  }
+  function detectPolyphonicChordWindow(samples, options) {
+    const sampleRate = Math.max(8e3, options.sampleRate);
+    const noiseGateDb = options.noiseGateDb ?? Math.max(-46, DEFAULT_NOISE_GATE_DB);
+    const minConfidence = options.minConfidence ?? 0.6;
+    const skipSamples = Math.min(
+      Math.floor(samples.length * 0.2),
+      Math.round((options.transientSkipMs ?? 25) / 1e3 * sampleRate)
+    );
+    const emptyChroma = new Array(12).fill(0);
+    if (samples.length < 512) {
+      return {
+        detectedSymbol: null,
+        bestCandidateSymbol: null,
+        confidence: 0,
+        gated: true,
+        gateReason: "below_noise_gate",
+        chroma: emptyChroma,
+        detectedMidis: [],
+        detectedBassMidi: null,
+        detectedBassPitchClass: null,
+        signalHealth: {
+          rmsDb: -96,
+          crestFactor: 0,
+          clippingRatio: 0,
+          highBandRatio: 0,
+          isCleanDi: false
+        },
+        topCandidates: []
+      };
+    }
+    const bodyStart = Math.min(skipSamples, Math.max(0, samples.length - 1024));
+    const bodyLen = samples.length - bodyStart;
+    let sumSq = 0;
+    let peakAbs = 0;
+    let clippedCount = 0;
+    for (let i = bodyStart; i < samples.length; i += 1) {
+      const x = samples[i] ?? 0;
+      const ax = Math.abs(x);
+      sumSq += x * x;
+      if (ax > peakAbs) peakAbs = ax;
+      if (ax >= 0.96) clippedCount += 1;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, bodyLen));
+    const rmsDb = linearToDbfs(rms);
+    const crestFactor = rms > 1e-6 ? peakAbs / rms : 0;
+    const clippingRatio = clippedCount / Math.max(1, bodyLen);
+    if (rmsDb < noiseGateDb) {
+      return {
+        detectedSymbol: null,
+        bestCandidateSymbol: null,
+        confidence: 0,
+        gated: true,
+        gateReason: "below_noise_gate",
+        chroma: emptyChroma,
+        detectedMidis: [],
+        detectedBassMidi: null,
+        detectedBassPitchClass: null,
+        signalHealth: {
+          rmsDb: Number(rmsDb.toFixed(2)),
+          crestFactor: Number(crestFactor.toFixed(2)),
+          clippingRatio: Number(clippingRatio.toFixed(4)),
+          highBandRatio: 0,
+          isCleanDi: false
+        },
+        topCandidates: []
+      };
+    }
+    const fftSize = bodyLen >= 8192 ? 8192 : bodyLen >= 4096 ? 4096 : 2048;
+    const fft = new Radix2Fft(fftSize);
+    const hann = createHannWindow(fftSize);
+    const binCount = (fftSize >> 1) + 1;
+    const binHz = sampleRate / fftSize;
+    const frameBuf = new Float32Array(fftSize);
+    const scratchReal = new Float32Array(fftSize);
+    const scratchImag = new Float32Array(fftSize);
+    const mag = new Float32Array(binCount);
+    const avgMag = new Float32Array(binCount);
+    const hop = Math.max(512, Math.floor(fftSize / 2));
+    let framesAveraged = 0;
+    for (let pos = bodyStart; pos + fftSize <= samples.length && framesAveraged < 4; pos += hop) {
+      for (let k = 0; k < fftSize; k += 1) {
+        frameBuf[k] = samples[pos + k] ?? 0;
+      }
+      fft.computeMagnitudeSpectrum(frameBuf, hann, scratchReal, scratchImag, mag);
+      for (let b = 0; b < binCount; b += 1) {
+        avgMag[b] = (avgMag[b] ?? 0) + (mag[b] ?? 0);
+      }
+      framesAveraged += 1;
+    }
+    if (framesAveraged === 0) {
+      frameBuf.fill(0);
+      for (let k = 0; k < Math.min(fftSize, bodyLen); k += 1) {
+        frameBuf[k] = samples[bodyStart + k] ?? 0;
+      }
+      fft.computeMagnitudeSpectrum(frameBuf, hann, scratchReal, scratchImag, avgMag);
+      framesAveraged = 1;
+    } else {
+      for (let b = 0; b < binCount; b += 1) {
+        avgMag[b] = (avgMag[b] ?? 0) / framesAveraged;
+      }
+    }
+    let lowMidEnergy = 0;
+    let highFuzzEnergy = 0;
+    for (let b = 1; b < binCount; b += 1) {
+      const f = b * binHz;
+      const e = (avgMag[b] ?? 0) * (avgMag[b] ?? 0);
+      if (f >= 75 && f <= 2e3) lowMidEnergy += e;
+      else if (f >= 2800 && f <= 8500) highFuzzEnergy += e;
+    }
+    const highBandRatio = lowMidEnergy > 1e-12 ? highFuzzEnergy / (lowMidEnergy + highFuzzEnergy) : 1;
+    const isDistorted = clippingRatio > 0.015 || crestFactor < 1.52 && highBandRatio > 0.14 || highBandRatio > 0.42;
+    const signalHealth = {
+      rmsDb: Number(rmsDb.toFixed(2)),
+      crestFactor: Number(crestFactor.toFixed(2)),
+      clippingRatio: Number(clippingRatio.toFixed(4)),
+      highBandRatio: Number(highBandRatio.toFixed(3)),
+      isCleanDi: !isDistorted
+    };
+    if (isDistorted) {
+      return {
+        detectedSymbol: null,
+        bestCandidateSymbol: null,
+        confidence: 0,
+        gated: true,
+        gateReason: "distortion_detected",
+        chroma: emptyChroma,
+        detectedMidis: [],
+        detectedBassMidi: null,
+        detectedBassPitchClass: null,
+        signalHealth,
+        topCandidates: []
+      };
+    }
+    const minMidi = 40;
+    const maxMidi = 88;
+    const midiSalience = new Float32Array(maxMidi + 1);
+    let maxSalience = 0;
+    for (let midi = minMidi; midi <= maxMidi; midi += 1) {
+      const f0 = midiToHz(midi);
+      const h1 = sampleSpectrumAtHz(avgMag, f0, binHz);
+      const h2 = sampleSpectrumAtHz(avgMag, f0 * 2, binHz);
+      const h3 = sampleSpectrumAtHz(avgMag, f0 * 3, binHz);
+      const h4 = sampleSpectrumAtHz(avgMag, f0 * 4, binHz);
+      if (h1 < 1e-6) continue;
+      const harmonicSupport = 1 * h1 + 0.45 * h2 + 0.2 * h3 + 0.08 * h4;
+      const fundamentalRatio = h1 / Math.max(1e-6, h1 + h2);
+      const ghostPenalty = fundamentalRatio < 0.28 ? 0.2 : 1;
+      const salience = harmonicSupport * ghostPenalty;
+      midiSalience[midi] = salience;
+      if (salience > maxSalience) maxSalience = salience;
+    }
+    if (maxSalience <= 1e-6) {
+      return {
+        detectedSymbol: null,
+        bestCandidateSymbol: null,
+        confidence: 0,
+        gated: true,
+        gateReason: "insufficient_polyphony",
+        chroma: emptyChroma,
+        detectedMidis: [],
+        detectedBassMidi: null,
+        detectedBassPitchClass: null,
+        signalHealth,
+        topCandidates: []
+      };
+    }
+    const cleanedSalience = new Float32Array(midiSalience);
+    for (let midi = minMidi + 12; midi <= maxMidi; midi += 1) {
+      const lowerOct = midiSalience[midi - 12] ?? 0;
+      const lowerFifth = midi >= minMidi + 19 ? midiSalience[midi - 19] ?? 0 : 0;
+      cleanedSalience[midi] = Math.max(
+        0,
+        (cleanedSalience[midi] ?? 0) - 0.32 * lowerOct - 0.18 * lowerFifth
+      );
+    }
+    const peakThreshold = maxSalience * 0.2;
+    const detectedMidis = [];
+    for (let midi = minMidi; midi <= maxMidi; midi += 1) {
+      const val = cleanedSalience[midi] ?? 0;
+      if (val < peakThreshold) continue;
+      const prev = midi > minMidi ? cleanedSalience[midi - 1] ?? 0 : 0;
+      const next = midi < maxMidi ? cleanedSalience[midi + 1] ?? 0 : 0;
+      if (val >= prev && val >= next) {
+        detectedMidis.push(midi);
+      }
+    }
+    const rawChroma = new Float64Array(12);
+    for (const midi of detectedMidis) {
+      const s = cleanedSalience[midi] ?? 0;
+      rawChroma[mod12(midi)] = (rawChroma[mod12(midi)] ?? 0) + s;
+    }
+    if (detectedMidis.length < 2) {
+      for (let midi = minMidi; midi <= maxMidi; midi += 1) {
+        const s = cleanedSalience[midi] ?? 0;
+        if (s > maxSalience * 0.16) {
+          rawChroma[mod12(midi)] = (rawChroma[mod12(midi)] ?? 0) + s;
+        }
+      }
+    }
+    let chromaNorm = 0;
+    for (let pc = 0; pc < 12; pc += 1) {
+      chromaNorm += (rawChroma[pc] ?? 0) * (rawChroma[pc] ?? 0);
+    }
+    chromaNorm = Math.sqrt(chromaNorm);
+    const chroma = Array.from(
+      { length: 12 },
+      (_, pc) => chromaNorm > 1e-9 ? Number(((rawChroma[pc] ?? 0) / chromaNorm).toFixed(4)) : 0
+    );
+    let detectedBassMidi = null;
+    for (const m of detectedMidis) {
+      if ((cleanedSalience[m] ?? 0) >= maxSalience * 0.22) {
+        detectedBassMidi = m;
+        break;
+      }
+    }
+    const detectedBassPitchClass = detectedBassMidi !== null ? mod12(detectedBassMidi) : null;
+    const candidateMap = /* @__PURE__ */ new Map();
+    if (options.candidateSymbols && options.candidateSymbols.length > 0) {
+      for (const sym of options.candidateSymbols) {
+        try {
+          const parsed = parseChordSymbol(sym);
+          candidateMap.set(parsed.symbol, parsed);
+        } catch {
+        }
+      }
+    }
+    for (const parsed of getDefaultTemplateChords()) {
+      if (!candidateMap.has(parsed.symbol)) {
+        candidateMap.set(parsed.symbol, parsed);
+      }
+    }
+    const detectedPcSet = new Set(detectedMidis.map((m) => mod12(m)));
+    const scoredCandidates = [];
+    for (const chord of candidateMap.values()) {
+      const template = new Float64Array(12);
+      const requiredPcs = /* @__PURE__ */ new Set();
+      for (const deg of chord.degrees) {
+        let weight = 0.85;
+        if (deg.role === "root") weight = 1.05;
+        else if (deg.role === "third") weight = 1.15;
+        else if (deg.role === "seventh") weight = 1.1;
+        else if (deg.role === "fifth") weight = 0.65;
+        else if (deg.role === "extension") weight = 1.15;
+        template[deg.pitchClass] = Math.max(template[deg.pitchClass] ?? 0, weight);
+        if (deg.role !== "fifth") {
+          requiredPcs.add(deg.pitchClass);
+        }
+      }
+      if (chord.isSlashChord) {
+        template[chord.bassPitchClass] = Math.max(
+          template[chord.bassPitchClass] ?? 0,
+          1.25
+        );
+        requiredPcs.add(chord.bassPitchClass);
+      }
+      let dot = 0;
+      let tplSq = 0;
+      let outOfChordEnergy = 0;
+      for (let pc = 0; pc < 12; pc += 1) {
+        const cVal = chroma[pc] ?? 0;
+        const tVal = template[pc] ?? 0;
+        dot += cVal * tVal;
+        tplSq += tVal * tVal;
+        if (tVal === 0) {
+          outOfChordEnergy += cVal * cVal;
+        }
+      }
+      const cosine = tplSq > 1e-9 ? dot / Math.sqrt(tplSq) : 0;
+      let covered = 0;
+      for (const pc of requiredPcs) {
+        if (detectedPcSet.has(pc) || (chroma[pc] ?? 0) >= 0.18) {
+          covered += 1;
+        }
+      }
+      const chordToneCoverage = requiredPcs.size > 0 ? covered / requiredPcs.size : 0;
+      const bassMatched = detectedBassPitchClass !== null && detectedBassPitchClass === chord.bassPitchClass;
+      const bassAdjustment = chord.isSlashChord ? bassMatched ? 0.2 : -0.26 : bassMatched ? 0.14 : -0.14;
+      const specificityBonus = chord.extensionPitchClasses.length > 0 && chordToneCoverage >= 0.85 ? 0.05 * Math.min(2, chord.extensionPitchClasses.length) : 0;
+      const leakagePenalty = outOfChordEnergy * 0.55;
+      const totalScore = 0.55 * cosine + 0.4 * chordToneCoverage + bassAdjustment + specificityBonus - leakagePenalty;
+      scoredCandidates.push({
+        symbol: chord.symbol,
+        score: Number(clamp2(totalScore, 0, 1.35).toFixed(4)),
+        chordToneCoverage: Number(chordToneCoverage.toFixed(3)),
+        bassMatched
+      });
+    }
+    scoredCandidates.sort((a, b) => b.score - a.score);
+    const topCandidates = scoredCandidates.slice(0, 5);
+    const best = topCandidates[0] ?? null;
+    const second = topCandidates[1] ?? null;
+    if (!best || detectedPcSet.size < 2) {
+      return {
+        detectedSymbol: null,
+        bestCandidateSymbol: best?.symbol ?? null,
+        confidence: 0,
+        gated: true,
+        gateReason: "insufficient_polyphony",
+        chroma,
+        detectedMidis,
+        detectedBassMidi,
+        detectedBassPitchClass,
+        signalHealth,
+        topCandidates
+      };
+    }
+    const margin = second ? Math.max(0, best.score - second.score) : 0.25;
+    const rawConf = 0.58 * clamp2(best.score, 0, 1) + 0.27 * best.chordToneCoverage + 0.15 * clamp2(margin / 0.12, 0, 1);
+    const confidence = Number(clamp2(rawConf, 0, 1).toFixed(3));
+    const gated = confidence < minConfidence || best.chordToneCoverage < 0.6;
+    return {
+      detectedSymbol: gated ? null : best.symbol,
+      bestCandidateSymbol: best.symbol,
+      confidence,
+      gated,
+      gateReason: gated ? "low_confidence" : "none",
+      chroma,
+      detectedMidis,
+      detectedBassMidi,
+      detectedBassPitchClass,
+      signalHealth,
+      topCandidates
+    };
+  }
+  function detectPolyphonicChordsInTake(samples, options) {
+    const sr = Math.max(8e3, options.sampleRate);
+    const totalDur = samples.length / sr;
+    const windows = options.windows && options.windows.length > 0 ? options.windows : (() => {
+      const step = Math.max(0.25, options.windowDurationSec ?? 1);
+      const list = [];
+      for (let t = 0; t + 0.15 < totalDur; t += step) {
+        list.push({
+          startTimeSec: t,
+          endTimeSec: Math.min(totalDur, t + step)
+        });
+      }
+      return list;
+    })();
+    const events = [];
+    for (let i = 0; i < windows.length; i += 1) {
+      const win = windows[i];
+      const startIdx = Math.max(0, Math.floor(win.startTimeSec * sr));
+      const endIdx = Math.min(samples.length, Math.ceil(win.endTimeSec * sr));
+      if (endIdx - startIdx < 512) continue;
+      const slice = samples.subarray(startIdx, endIdx);
+      const detection = detectPolyphonicChordWindow(slice, options);
+      events.push({
+        id: `chord-${i + 1}`,
+        startTimeSec: Number(win.startTimeSec.toFixed(4)),
+        endTimeSec: Number(win.endTimeSec.toFixed(4)),
+        ...detection
+      });
+    }
+    return events;
+  }
+
   // src/core/dsp/onset-detector.ts
   var DEFAULT_ONSET_FFT_SIZE = 256;
   var DEFAULT_ONSET_HOP_SIZE = 128;
@@ -1489,6 +2822,17 @@
           vibratoPassages.push(vibrato);
         }
       }
+      const prevNoteMidi = notes.length > 0 ? notes[notes.length - 1].midiPitch : null;
+      const rawStartForClassifier = startTimeSec + latencyCompSec;
+      const rawEndForClassifier = endTimeSec + latencyCompSec;
+      const transient = classifyNoteTransient(samples, sampleRate, {
+        startTimeSec: rawStartForClassifier,
+        endTimeSec: rawEndForClassifier,
+        contourArticulation: seg.articulation,
+        pitchConfidence: meanConfidence,
+        prevMidi: prevNoteMidi,
+        currentMidi: midiPitch
+      });
       notes.push({
         id,
         startTimeSec: Number(startTimeSec.toFixed(4)),
@@ -1508,11 +2852,20 @@
         contourStartIndex: seg.startIndex,
         contourEndIndex: seg.endIndex,
         bend,
-        vibrato
+        vibrato,
+        articulationClass: transient.articulationClass,
+        articulationConfidence: transient.confidence,
+        transientFeatures: transient.features
       });
     }
     const legato = analyzeLegato(notes);
     const lowConfidenceNoteCount = notes.filter((n) => n.lowConfidence).length;
+    const chords = options.detectChords ? detectPolyphonicChordsInTake(samples, {
+      sampleRate,
+      noiseGateDb,
+      candidateSymbols: options.chordCandidates,
+      windows: options.chordWindows
+    }) : void 0;
     return {
       sampleRate,
       durationSeconds: Number((samples.length / sampleRate).toFixed(4)),
@@ -1524,7 +2877,8 @@
       bends,
       vibratoPassages,
       legato,
-      lowConfidenceNoteCount
+      lowConfidenceNoteCount,
+      ...chords !== void 0 ? { chords } : {}
     };
   }
 

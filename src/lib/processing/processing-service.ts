@@ -5,7 +5,9 @@ import type {
   LocalLessonSummary,
   Stem,
   StemSeparationModel,
+  TempoBeat,
   TempoMap,
+  TempoMapBeatEdit,
   TranscriptionAudioSource,
   TranscriptionSettings,
 } from "@/core";
@@ -72,6 +74,8 @@ export interface TempoMapOverrideRequest {
   downbeatOffsetSeconds?: number;
   beatPhaseShift?: number;
   halfDoubleFactor?: 0.5 | 1 | 2;
+  beatEdit?: TempoMapBeatEdit;
+  editedBeats?: TempoBeat[];
 }
 
 /**

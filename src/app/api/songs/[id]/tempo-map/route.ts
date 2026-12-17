@@ -1,6 +1,11 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { applyTempoMapOverride, type TempoMap } from "@/core";
+import {
+  applyTempoMapOverride,
+  type TempoBeat,
+  type TempoMap,
+  type TempoMapBeatEdit,
+} from "@/core";
 import { getServerStorage } from "@/server/storage/sqlite-adapter";
 import { getProcessingJobManager } from "@/server/processing/job-runner";
 
@@ -57,6 +62,8 @@ export async function PUT(
     downbeatOffsetSeconds?: number;
     beatPhaseShift?: number;
     halfDoubleFactor?: 0.5 | 1 | 2;
+    beatEdit?: TempoMapBeatEdit;
+    editedBeats?: TempoBeat[];
   };
 
   const existing =
@@ -93,6 +100,8 @@ export async function PUT(
         body.halfDoubleFactor === 2
           ? body.halfDoubleFactor
           : undefined,
+      beatEdit: body.beatEdit,
+      editedBeats: Array.isArray(body.editedBeats) ? body.editedBeats : undefined,
       durationSeconds: Math.max(1, song.duration),
     },
   );

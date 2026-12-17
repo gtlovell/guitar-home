@@ -21,6 +21,30 @@ export const TechniqueSchema = z.enum([
 ]);
 export type Technique = z.infer<typeof TechniqueSchema>;
 
+export const BendCurvePointSchema = z.object({
+  /** Normalized horizontal time position along the note duration in [0, 1]. */
+  position: z.number().finite().min(0).max(1),
+  /** Pitch bend offset above fretted note in semitones (0..4). */
+  semitones: z.number().finite().min(0).max(4),
+});
+export type BendCurvePoint = z.infer<typeof BendCurvePointSchema>;
+
+export const SlideTypeSchema = z.enum([
+  "legato",
+  "shift",
+  "into_from_below",
+  "into_from_above",
+  "out_down",
+  "out_up",
+]);
+export type SlideType = z.infer<typeof SlideTypeSchema>;
+
+export const VibratoStyleSchema = z.enum(["slight", "wide"]);
+export type VibratoStyle = z.infer<typeof VibratoStyleSchema>;
+
+export const GraceTypeSchema = z.enum(["before_beat", "on_beat"]);
+export type GraceType = z.infer<typeof GraceTypeSchema>;
+
 export const LeftFingerSchema = z.union([
   z.literal(1),
   z.literal(2),
@@ -99,6 +123,10 @@ export const LessonNoteSchema = z
     midiPitch: z.number().int().min(MIN_MIDI_PITCH).max(MAX_MIDI_PITCH),
     techniques: z.array(TechniqueSchema),
     bendSemitones: z.number().finite().positive().max(4).optional(),
+    bendCurve: z.array(BendCurvePointSchema).min(2).max(16).optional(),
+    slideType: SlideTypeSchema.optional(),
+    vibratoStyle: VibratoStyleSchema.optional(),
+    graceType: GraceTypeSchema.optional(),
     leftFinger: LeftFingerSchema.optional(),
     rightFinger: RightFingerSchema.optional(),
     fingeringSource: FingeringSourceSchema.optional(),
@@ -106,13 +134,57 @@ export const LessonNoteSchema = z
   })
   .refine(
     (note) =>
-      note.bendSemitones === undefined || note.techniques.includes("bend"),
+      (note.bendSemitones === undefined && note.bendCurve === undefined) ||
+      note.techniques.includes("bend"),
     {
-      message: "bendSemitones may only be set when 'bend' is in techniques",
+      message: "bendSemitones/bendCurve may only be set when 'bend' is in techniques",
       path: ["bendSemitones"],
     },
   );
 export type LessonNote = z.infer<typeof LessonNoteSchema>;
+
+export const LessonTrackInstrumentSchema = z.enum([
+  "guitar",
+  "lead_guitar",
+  "rhythm_guitar",
+  "clean_guitar",
+  "bass",
+  "other",
+]);
+export type LessonTrackInstrument = z.infer<typeof LessonTrackInstrumentSchema>;
+
+export const LessonTrackSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  instrument: LessonTrackInstrumentSchema.default("guitar"),
+  tuning: z
+    .array(z.number().int().min(MIN_MIDI_PITCH).max(MAX_MIDI_PITCH))
+    .min(4)
+    .max(8),
+  capo: z.number().int().min(0).max(MAX_FRET).default(0),
+  notes: z.array(LessonNoteSchema),
+});
+export type LessonTrack = z.infer<typeof LessonTrackSchema>;
+
+export const TabAudioSyncAnchorSchema = z.object({
+  id: z.string().min(1),
+  bar: z.number().int().min(1),
+  beat: z.number().int().min(1).default(1),
+  audioTimeSec: z.number().finite().nonnegative(),
+  label: z.string().optional(),
+});
+export type TabAudioSyncAnchor = z.infer<typeof TabAudioSyncAnchorSchema>;
+
+export const ImportedTabFormatSchema = z.enum(["gp", "musicxml", "ascii"]);
+export type ImportedTabFormat = z.infer<typeof ImportedTabFormatSchema>;
+
+export const ImportedTabSourceSchema = z.object({
+  format: ImportedTabFormatSchema,
+  originalFileName: z.string().min(1),
+  originalAssetPath: z.string().min(1).nullable().optional(),
+  trackCount: z.number().int().min(1).optional(),
+});
+export type ImportedTabSource = z.infer<typeof ImportedTabSourceSchema>;
 
 export const LessonSourceSchema = z.enum(["local", "ai", "import"]);
 export type LessonSource = z.infer<typeof LessonSourceSchema>;
@@ -135,6 +207,10 @@ export const LessonDocumentSchema = z
     sections: z.array(LessonSectionSchema),
     cues: z.array(PracticeCueSchema),
     notes: z.array(LessonNoteSchema),
+    tracks: z.array(LessonTrackSchema).min(1).optional(),
+    activeTrackIndex: z.number().int().min(0).optional(),
+    syncAnchors: z.array(TabAudioSyncAnchorSchema).optional(),
+    importedSource: ImportedTabSourceSchema.optional(),
   })
   .superRefine((doc, ctx) => {
     const stringCount = doc.tuning.length;
@@ -147,6 +223,20 @@ export const LessonDocumentSchema = z
         });
       }
     });
+    if (doc.tracks) {
+      doc.tracks.forEach((track, tIdx) => {
+        const trackStrings = track.tuning.length;
+        track.notes.forEach((note, nIdx) => {
+          if (note.string > trackStrings) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `Track "${track.name}" note string ${note.string} exceeds track tuning string count (${trackStrings})`,
+              path: ["tracks", tIdx, "notes", nIdx, "string"],
+            });
+          }
+        });
+      });
+    }
   });
 
 export type LessonDocument = z.infer<typeof LessonDocumentSchema>;

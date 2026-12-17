@@ -246,6 +246,57 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_ai_usage_created_at ON ai_usage(created_at);
     `,
   },
+  {
+    version: 2,
+    name: "0002_m12_extended_strings_tab_formats_and_chord_drills",
+    sql: `
+      PRAGMA foreign_keys = OFF;
+
+      CREATE TABLE tabs_v2 (
+        id TEXT PRIMARY KEY,
+        format TEXT NOT NULL CHECK (format IN ('internal', 'gp', 'musicxml', 'ascii')),
+        data_json TEXT NOT NULL,
+        file_path TEXT,
+        tuning_json TEXT NOT NULL,
+        capo INTEGER NOT NULL DEFAULT 0 CHECK (capo >= 0 AND capo <= 24)
+      );
+      INSERT INTO tabs_v2 (id, format, data_json, file_path, tuning_json, capo)
+        SELECT id, format, data_json, file_path, tuning_json, capo FROM tabs;
+      DROP TABLE tabs;
+      ALTER TABLE tabs_v2 RENAME TO tabs;
+
+      CREATE TABLE tab_notes_v2 (
+        id TEXT PRIMARY KEY,
+        tab_id TEXT NOT NULL REFERENCES tabs(id) ON DELETE CASCADE,
+        start_beat REAL NOT NULL CHECK (start_beat >= 0),
+        duration REAL NOT NULL CHECK (duration > 0),
+        string INTEGER NOT NULL CHECK (string >= 1 AND string <= 8),
+        fret INTEGER NOT NULL CHECK (fret >= 0 AND fret <= 24),
+        midi_pitch INTEGER NOT NULL CHECK (midi_pitch >= 0 AND midi_pitch <= 127),
+        techniques_json TEXT NOT NULL,
+        left_finger TEXT,
+        right_finger TEXT,
+        confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1)
+      );
+      INSERT INTO tab_notes_v2 (id, tab_id, start_beat, duration, string, fret, midi_pitch, techniques_json, left_finger, right_finger, confidence)
+        SELECT id, tab_id, start_beat, duration, string, fret, midi_pitch, techniques_json, left_finger, right_finger, confidence FROM tab_notes;
+      DROP TABLE tab_notes;
+      ALTER TABLE tab_notes_v2 RENAME TO tab_notes;
+      CREATE INDEX IF NOT EXISTS idx_tab_notes_tab_id ON tab_notes(tab_id);
+
+      CREATE TABLE drills_v2 (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL CHECK (type IN ('bend', 'vibrato', 'legato', 'timing', 'rhythm', 'chord_vocabulary', 'call_response', 'ear')),
+        settings_json TEXT NOT NULL
+      );
+      INSERT INTO drills_v2 (id, type, settings_json)
+        SELECT id, type, settings_json FROM drills;
+      DROP TABLE drills;
+      ALTER TABLE drills_v2 RENAME TO drills;
+
+      PRAGMA foreign_keys = ON;
+    `,
+  },
 ] as const;
 
 export interface MigrationRunResult {

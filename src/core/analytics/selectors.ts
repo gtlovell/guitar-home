@@ -485,7 +485,8 @@ function formatTargetFallbackLabel(
       vibrato: "Vibrato Control",
       legato: "Legato Evenness",
       timing: "Funk Timing & Groove",
-      rhythm: "Rhythm Guitar",
+      rhythm: "Funk Rhythm Guitar",
+      chord_vocabulary: "Fusion Chord Vocabulary",
       call_response: "Call & Response",
       ear: "Ear Training",
     };

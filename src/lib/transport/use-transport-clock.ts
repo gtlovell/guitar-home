@@ -93,6 +93,7 @@ export function useTransportClock(): void {
         beat: tick.beat,
         isGapMuted: tick.isGapMuted,
         isCountIn: tick.isCountIn,
+        localBpm: tick.localBpm,
       });
     });
   }, [setMetronomeVisualTick]);

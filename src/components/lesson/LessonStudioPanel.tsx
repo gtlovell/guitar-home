@@ -22,12 +22,17 @@ import {
   addLessonCue,
   addLessonNote,
   addLessonSection,
+  addLessonTrack,
   alignAndScoreTake,
+  applyTabAudioSyncAnchors,
   beatToTimeSeconds,
+  computeTempoMapBeatsFingerprint,
+  createBendCurvePreset,
   createEditHistory,
   deleteLessonCue,
   deleteLessonNote,
   deleteLessonSection,
+  ensureLessonTracks,
   findAdjacentStringSamePitch,
   formatUsdCost,
   getLessonPlaybackSnapshot,
@@ -40,6 +45,7 @@ import {
   pushLessonEdit,
   redoLessonEdit,
   resyncNotesToTempoMap,
+  switchLessonTrack,
   synthesizeGuitarDiClip,
   timeSecondsToBeat,
   undoLessonEdit,
@@ -50,15 +56,21 @@ import {
   type AILessonUsageBreakdown,
   type Attempt,
   type AttemptScoringSummary,
+  type BendCurvePoint,
+  type BendCurvePresetId,
   type FingeringSource,
+  type GraceType,
   type LeftFinger,
   type LessonDocument,
   type LessonEditHistory,
   type RightFinger,
+  type SlideType,
   type Song,
   type Stem,
+  type TabAudioSyncAnchor,
   type Technique,
   type TempoMap,
+  type VibratoStyle,
 } from "@/core";
 import {
   Fretboard,
@@ -71,6 +83,7 @@ import { AlphaTabPlayer } from "./AlphaTabPlayer";
 import { LocalTranscriptionPanel } from "./LocalTranscriptionPanel";
 import { MultimodalAILessonPanel } from "./MultimodalAILessonPanel";
 import { ProposeFixDialog } from "./ProposeFixDialog";
+import { TabImportPanel } from "./TabImportPanel";
 import {
   formatPreciseTimecode,
   useTransportStore,
@@ -179,7 +192,15 @@ export function LessonStudioPanel({
   const [newCueBar, setNewCueBar] = useState("1");
   const [newCueText, setNewCueText] = useState("");
 
+  // M12 (LOV-288): Multi-track & Audio Sync Anchor inline state
+  const [newTrackPresetId, setNewTrackPresetId] = useState("guitar-7");
+  const [newTrackName, setNewTrackName] = useState("");
+  const [anchorBarDraft, setAnchorBarDraft] = useState("1");
+  const [anchorTimeDraft, setAnchorTimeDraft] = useState("0");
+  const [anchorLabelDraft, setAnchorLabelDraft] = useState("");
+
   const persistRequestIdRef = useRef(0);
+  const lastInheritedTempoFpRef = useRef<string | null>(null);
 
   // Transport store bindings for synced 60 fps fretboard & live DI overlay
   const currentTime = useTransportStore((s) => s.currentTime);
@@ -265,6 +286,47 @@ export function LessonStudioPanel({
   useEffect(() => {
     void refreshLessonAIUsage(lesson?.id ?? null);
   }, [lesson?.id, refreshLessonAIUsage]);
+
+  // M12 (LOV-285): Automatically inherit manual beat-marker edits from activeSongTempoMap
+  // so synced alphaTab cursor & note startTime stay tightly aligned with Smart Metronome.
+  useEffect(() => {
+    if (
+      !activeSong ||
+      !activeSongTempoMap ||
+      activeSongTempoMap.beats_json.length === 0 ||
+      !lesson ||
+      lesson.songId !== activeSong.id
+    ) {
+      return;
+    }
+    const songFp = `${activeSongTempoMap.id}:${computeTempoMapBeatsFingerprint(activeSongTempoMap.beats_json)}`;
+    const lessonFp = `${activeSongTempoMap.id}:${computeTempoMapBeatsFingerprint(lesson.tempoMap.beats)}`;
+    if (songFp === lastInheritedTempoFpRef.current || songFp === lessonFp) {
+      lastInheritedTempoFpRef.current = songFp;
+      return;
+    }
+    lastInheritedTempoFpRef.current = songFp;
+    const [numRaw, denRaw] = activeSongTempoMap.time_signature
+      .split("/")
+      .map(Number);
+    const num =
+      Number.isInteger(numRaw) && numRaw! >= 1 && numRaw! <= 16 ? numRaw! : 4;
+    const den = ([1, 2, 4, 8, 16].includes(denRaw ?? 4) ? denRaw : 4) as
+      | 1
+      | 2
+      | 4
+      | 8
+      | 16;
+    const synced = resyncNotesToTempoMap({
+      ...lesson,
+      tempoMap: {
+        bpmEstimate: activeSongTempoMap.bpm_estimate,
+        timeSignature: [num, den],
+        beats: activeSongTempoMap.beats_json,
+      },
+    });
+    setLesson(synced);
+  }, [activeSong, activeSongTempoMap, lesson]);
 
   const openProposeFixForBars = useCallback(
     (startBar: number, endBar: number, hint?: string) => {
@@ -1128,6 +1190,297 @@ export function LessonStudioPanel({
         </div>
       </div>
 
+      {/* M12 (LOV-288): Guitar Pro, MusicXML & ASCII Tab Importer */}
+      <TabImportPanel
+        activeSongId={activeSong?.id ?? null}
+        onImported={(imported) => handleLocalLessonGenerated(imported)}
+      />
+
+      {/* M12 (LOV-288): Multi-Track 4–8 String Switcher & Preserved Original File Badge */}
+      <div
+        data-testid="lesson-track-bar"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5"
+        style={{
+          backgroundColor: "var(--studio-surface)",
+          border: "1px solid var(--studio-border)",
+        }}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className="text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--studio-ink-muted)" }}
+          >
+            Tracks ({lesson.tuning.length}-str)
+          </span>
+          {ensureLessonTracks(lesson).map((track, idx) => {
+            const active = (lesson.activeTrackIndex ?? 0) === idx;
+            return (
+              <button
+                key={track.id}
+                type="button"
+                data-testid={`lesson-track-btn-${idx}`}
+                aria-pressed={active}
+                onClick={() => {
+                  const switched = switchLessonTrack(lesson, idx);
+                  setSelectedNoteId(switched.notes[0]?.id ?? null);
+                  commitEdit(switched);
+                }}
+                className="h-7 rounded-md px-2.5 text-xs font-medium"
+                style={{
+                  backgroundColor: active
+                    ? "var(--studio-primary)"
+                    : "var(--studio-well)",
+                  border: `1px solid ${
+                    active ? "var(--studio-primary)" : "var(--studio-border)"
+                  }`,
+                  color: active
+                    ? "var(--studio-primary-fg)"
+                    : "var(--studio-ink-secondary)",
+                }}
+              >
+                {track.name} ({track.tuning.length}s · {track.notes.length})
+              </button>
+            );
+          })}
+
+          {lesson.importedSource?.originalAssetPath ? (
+            <a
+              href={`/api/lessons/${lesson.id}/original`}
+              data-testid="lesson-original-file-link"
+              className="ml-1 inline-flex h-7 items-center rounded-md px-2 font-mono text-[11px] underline"
+              style={{
+                backgroundColor: "var(--studio-well)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-accent)",
+              }}
+            >
+              Original: {lesson.importedSource.originalFileName}
+            </a>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            type="text"
+            data-testid="lesson-new-track-name"
+            placeholder="New track name"
+            value={newTrackName}
+            onChange={(e) => setNewTrackName(e.target.value)}
+            className="h-7 w-32 rounded-md px-2 text-xs"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-ink)",
+            }}
+          />
+          <select
+            aria-label="New track tuning"
+            data-testid="lesson-new-track-tuning"
+            value={newTrackPresetId}
+            onChange={(e) => setNewTrackPresetId(e.target.value)}
+            className="h-7 rounded-md px-1.5 text-xs"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-ink)",
+            }}
+          >
+            {GUITAR_TUNING_PRESETS.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            data-testid="lesson-add-track-btn"
+            onClick={() => {
+              const preset =
+                GUITAR_TUNING_PRESETS.find((p) => p.id === newTrackPresetId) ??
+                GUITAR_TUNING_PRESETS[0]!;
+              const next = addLessonTrack(lesson, {
+                name: newTrackName.trim() || preset.label.split("(")[0]!.trim(),
+                tuning: preset.tuning,
+              });
+              setNewTrackName("");
+              setSelectedNoteId(null);
+              commitEdit(next);
+            }}
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border-strong)",
+              color: "var(--studio-ink)",
+            }}
+          >
+            <Plus aria-hidden="true" className="h-3 w-3" />
+            <span>Add Track</span>
+          </button>
+        </div>
+      </div>
+
+      {/* M12 (LOV-288): Tab-to-Audio Bar Alignment Anchors (always visible for imported/edited tabs) */}
+      <div
+        data-testid="tab-audio-sync-panel"
+        className="flex flex-col gap-2 rounded-xl p-3"
+        style={{
+          backgroundColor: "var(--studio-surface)",
+          border: "1px solid var(--studio-border)",
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span
+            className="text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--studio-ink-secondary)" }}
+          >
+            Audio Sync Anchors (Bar → Song Audio)
+          </span>
+          <button
+            type="button"
+            data-testid="sync-anchor-use-playhead"
+            onClick={() => setAnchorTimeDraft(currentTime.toFixed(3))}
+            className="h-6 rounded px-2 font-mono text-[10px]"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-accent)",
+            }}
+          >
+            Use Playhead ({currentTime.toFixed(2)}s)
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <label className="flex items-center gap-1">
+            <span
+              className="font-mono text-[10px]"
+              style={{ color: "var(--studio-ink-muted)" }}
+            >
+              Bar
+            </span>
+            <input
+              type="number"
+              data-testid="sync-anchor-bar-input"
+              min={1}
+              max={Math.max(1, totalBars)}
+              value={anchorBarDraft}
+              onChange={(e) => setAnchorBarDraft(e.target.value)}
+              className="h-7 w-14 rounded px-1.5 font-mono text-xs"
+              style={{
+                backgroundColor: "var(--studio-well)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink)",
+              }}
+            />
+          </label>
+          <label className="flex items-center gap-1">
+            <span
+              className="font-mono text-[10px]"
+              style={{ color: "var(--studio-ink-muted)" }}
+            >
+              Audio(s)
+            </span>
+            <input
+              type="number"
+              data-testid="sync-anchor-time-input"
+              step={0.05}
+              min={0}
+              value={anchorTimeDraft}
+              onChange={(e) => setAnchorTimeDraft(e.target.value)}
+              className="h-7 w-20 rounded px-1.5 font-mono text-xs"
+              style={{
+                backgroundColor: "var(--studio-well)",
+                border: "1px solid var(--studio-border)",
+                color: "var(--studio-ink)",
+              }}
+            />
+          </label>
+          <input
+            type="text"
+            data-testid="sync-anchor-label-input"
+            placeholder="Label (e.g. Verse)"
+            value={anchorLabelDraft}
+            onChange={(e) => setAnchorLabelDraft(e.target.value)}
+            className="h-7 min-w-[100px] flex-1 rounded px-2 text-xs"
+            style={{
+              backgroundColor: "var(--studio-well)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-ink)",
+            }}
+          />
+          <button
+            type="button"
+            data-testid="sync-anchor-add-btn"
+            onClick={() => {
+              const bar = Math.max(1, Math.round(Number(anchorBarDraft) || 1));
+              const audioTimeSec = Math.max(0, Number(anchorTimeDraft) || 0);
+              const existing = lesson.syncAnchors ?? [];
+              const nextAnchors: TabAudioSyncAnchor[] = [
+                ...existing.filter((a) => a.bar !== bar),
+                {
+                  id: `anchor-b${bar}-${Date.now().toString(36)}`,
+                  bar,
+                  beat: 1,
+                  audioTimeSec: Number(audioTimeSec.toFixed(3)),
+                  label: anchorLabelDraft.trim() || `Bar ${bar}`,
+                },
+              ];
+              setAnchorLabelDraft("");
+              commitEdit(
+                applyTabAudioSyncAnchors(lesson, nextAnchors, {
+                  songDurationSeconds: activeSong?.duration,
+                }),
+              );
+            }}
+            className="h-7 rounded px-2.5 text-xs font-medium"
+            style={{
+              backgroundColor: "var(--studio-primary)",
+              color: "var(--studio-primary-fg)",
+            }}
+          >
+            Anchor &amp; Sync
+          </button>
+        </div>
+
+        {(lesson.syncAnchors?.length ?? 0) > 0 ? (
+          <div className="flex flex-wrap gap-1.5">
+            {lesson.syncAnchors!.map((anchor) => (
+              <span
+                key={anchor.id}
+                data-testid={`sync-anchor-pill-${anchor.bar}`}
+                className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[10px]"
+                style={{
+                  backgroundColor: "var(--studio-well)",
+                  border: "1px solid var(--studio-accent)",
+                  color: "var(--studio-accent)",
+                }}
+              >
+                <span>
+                  Bar {anchor.bar} → {anchor.audioTimeSec.toFixed(2)}s
+                  {anchor.label ? ` (${anchor.label})` : ""}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Remove Bar ${anchor.bar} sync anchor`}
+                  onClick={() => {
+                    const remaining = (lesson.syncAnchors ?? []).filter(
+                      (a) => a.id !== anchor.id,
+                    );
+                    commitEdit({
+                      ...lesson,
+                      syncAnchors: remaining,
+                    });
+                  }}
+                  style={{ color: "var(--studio-danger)" }}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
       {/* M5: Local Song-to-Lesson Transcription (Spotify Basic Pitch ML Worker + Browser Web Worker Fallback) */}
       <LocalTranscriptionPanel
         activeSong={activeSong}
@@ -1910,41 +2263,297 @@ export function LessonStudioPanel({
                 </div>
 
                 {selectedNote.techniques.includes("bend") ? (
-                  <div className="mt-1 flex items-center gap-2">
-                    <label
-                      htmlFor="inspector-bend-semitones"
-                      className="text-[11px]"
-                      style={{ color: "var(--studio-ink-muted)" }}
-                    >
-                      Bend target:
-                    </label>
-                    <select
-                      id="inspector-bend-semitones"
-                      data-testid="inspector-bend-semitones"
-                      value={selectedNote.bendSemitones ?? 2}
-                      onChange={(e) =>
-                        commitEdit(
-                          updateLessonNote(lesson, selectedNote.id, {
-                            bendSemitones: Number(e.target.value),
-                          }),
-                        )
-                      }
-                      className="h-7 rounded-md px-2 font-mono text-xs"
-                      style={{
-                        backgroundColor: "var(--studio-well)",
-                        border: "1px solid var(--studio-border)",
-                        color: "var(--studio-ink)",
-                      }}
-                    >
-                      <option value={0.5}>Quarter (0.5 st)</option>
-                      <option value={1}>Half-step (1 st)</option>
-                      <option value={1.5}>3/4 step (1.5 st)</option>
-                      <option value={2}>Whole-step (2 st)</option>
-                      <option value={3}>1.5-step (3 st)</option>
-                      <option value={4}>2-step (4 st)</option>
-                    </select>
+                  <div
+                    data-testid="bend-curve-editor"
+                    className="mt-1.5 flex flex-col gap-2 rounded-lg p-2.5"
+                    style={{
+                      backgroundColor: "var(--studio-well)",
+                      border: "1px solid var(--studio-border)",
+                    }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <label
+                          htmlFor="inspector-bend-semitones"
+                          className="text-[11px] font-medium"
+                          style={{ color: "var(--studio-ink-secondary)" }}
+                        >
+                          Bend Peak:
+                        </label>
+                        <select
+                          id="inspector-bend-semitones"
+                          data-testid="inspector-bend-semitones"
+                          value={selectedNote.bendSemitones ?? 2}
+                          onChange={(e) => {
+                            const semi = Number(e.target.value);
+                            commitEdit(
+                              updateLessonNote(lesson, selectedNote.id, {
+                                bendSemitones: semi,
+                                bendCurve: [
+                                  { position: 0, semitones: 0 },
+                                  { position: 0.4, semitones: semi },
+                                  { position: 1, semitones: semi },
+                                ],
+                              }),
+                            );
+                          }}
+                          className="h-7 rounded-md px-2 font-mono text-xs"
+                          style={{
+                            backgroundColor: "var(--studio-surface)",
+                            border: "1px solid var(--studio-border)",
+                            color: "var(--studio-ink)",
+                          }}
+                        >
+                          <option value={0.5}>Quarter (0.5 st)</option>
+                          <option value={1}>Half-step (1 st)</option>
+                          <option value={1.5}>3/4 step (1.5 st)</option>
+                          <option value={2}>Whole-step (2 st)</option>
+                          <option value={3}>1.5-step (3 st)</option>
+                          <option value={4}>2-step (4 st)</option>
+                        </select>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        {(
+                          [
+                            { id: "half_bend", label: "½" },
+                            { id: "whole_bend", label: "Full" },
+                            { id: "bend_release", label: "Bend+Rel" },
+                            { id: "pre_bend_release", label: "Pre+Rel" },
+                          ] as const satisfies ReadonlyArray<{
+                            id: BendCurvePresetId;
+                            label: string;
+                          }>
+                        ).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            data-testid={`bend-preset-${p.id}`}
+                            onClick={() => {
+                              const preset = createBendCurvePreset(p.id);
+                              commitEdit(
+                                updateLessonNote(lesson, selectedNote.id, {
+                                  bendSemitones: preset.bendSemitones,
+                                  bendCurve: preset.bendCurve,
+                                }),
+                              );
+                            }}
+                            className="h-6 rounded px-1.5 font-mono text-[10px]"
+                            style={{
+                              backgroundColor: "var(--studio-surface)",
+                              border: "1px solid var(--studio-border)",
+                              color: "var(--studio-ink-secondary)",
+                            }}
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Multi-point Bend/Release Curve SVG Preview + Point Editor */}
+                    {(() => {
+                      const activeCurve: BendCurvePoint[] =
+                        selectedNote.bendCurve && selectedNote.bendCurve.length >= 2
+                          ? selectedNote.bendCurve
+                          : [
+                              { position: 0, semitones: 0 },
+                              { position: 0.4, semitones: selectedNote.bendSemitones ?? 2 },
+                              { position: 1, semitones: selectedNote.bendSemitones ?? 2 },
+                            ];
+                      const maxSemi = Math.max(
+                        2,
+                        ...activeCurve.map((pt) => pt.semitones),
+                      );
+                      const svgPoints = activeCurve
+                        .map((pt) => {
+                          const x = 8 + pt.position * 184;
+                          const y = 44 - (pt.semitones / maxSemi) * 34;
+                          return `${x.toFixed(1)},${y.toFixed(1)}`;
+                        })
+                        .join(" ");
+
+                      return (
+                        <div className="flex flex-col gap-1.5">
+                          <svg
+                            viewBox="0 0 200 52"
+                            className="h-12 w-full rounded"
+                            style={{ backgroundColor: "var(--studio-surface)" }}
+                            aria-label="Bend release curve preview"
+                          >
+                            <line
+                              x1="8"
+                              y1="44"
+                              x2="192"
+                              y2="44"
+                              stroke="var(--studio-border)"
+                              strokeDasharray="3 3"
+                            />
+                            <polyline
+                              fill="none"
+                              stroke="var(--studio-accent)"
+                              strokeWidth="2.2"
+                              points={svgPoints}
+                            />
+                            {activeCurve.map((pt, idx) => {
+                              const cx = 8 + pt.position * 184;
+                              const cy = 44 - (pt.semitones / maxSemi) * 34;
+                              return (
+                                <circle
+                                  key={idx}
+                                  cx={cx}
+                                  cy={cy}
+                                  r="3.2"
+                                  fill="var(--studio-primary)"
+                                />
+                              );
+                            })}
+                          </svg>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                            {activeCurve.map((pt, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono"
+                                style={{
+                                  backgroundColor: "var(--studio-surface)",
+                                  border: "1px solid var(--studio-border)",
+                                }}
+                              >
+                                <span>{Math.round(pt.position * 100)}%</span>
+                                <input
+                                  type="number"
+                                  aria-label={`Bend point ${idx + 1} semitones`}
+                                  data-testid={`bend-point-semi-${idx}`}
+                                  step={0.5}
+                                  min={0}
+                                  max={4}
+                                  value={pt.semitones}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    if (!Number.isFinite(val)) return;
+                                    const nextCurve = activeCurve.map((p, i) =>
+                                      i === idx
+                                        ? { ...p, semitones: Math.max(0, Math.min(4, val)) }
+                                        : p,
+                                    );
+                                    const peak = Math.max(
+                                      0.5,
+                                      ...nextCurve.map((p) => p.semitones),
+                                    );
+                                    commitEdit(
+                                      updateLessonNote(lesson, selectedNote.id, {
+                                        bendCurve: nextCurve,
+                                        bendSemitones: peak,
+                                      }),
+                                    );
+                                  }}
+                                  className="h-5 w-11 rounded px-1 text-center text-[10px]"
+                                  style={{
+                                    backgroundColor: "var(--studio-well)",
+                                    color: "var(--studio-ink)",
+                                  }}
+                                />
+                                <span>st</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 ) : null}
+
+                {/* Slide / Vibrato / Grace Sub-Options */}
+                <div className="mt-1 flex flex-wrap items-center gap-2">
+                  {selectedNote.techniques.includes("slide") ? (
+                    <label className="flex items-center gap-1.5 text-[11px]">
+                      <span style={{ color: "var(--studio-ink-muted)" }}>
+                        Slide:
+                      </span>
+                      <select
+                        data-testid="inspector-slide-type"
+                        value={selectedNote.slideType ?? "legato"}
+                        onChange={(e) =>
+                          commitEdit(
+                            updateLessonNote(lesson, selectedNote.id, {
+                              slideType: e.target.value as SlideType,
+                            }),
+                          )
+                        }
+                        className="h-7 rounded-md px-1.5 text-xs"
+                        style={{
+                          backgroundColor: "var(--studio-well)",
+                          border: "1px solid var(--studio-border)",
+                          color: "var(--studio-ink)",
+                        }}
+                      >
+                        <option value="legato">Legato Slide (sl)</option>
+                        <option value="shift">Shift Slide (ss)</option>
+                        <option value="into_from_below">Slide In Below</option>
+                        <option value="into_from_above">Slide In Above</option>
+                        <option value="out_down">Slide Out Down</option>
+                        <option value="out_up">Slide Out Up</option>
+                      </select>
+                    </label>
+                  ) : null}
+
+                  {selectedNote.techniques.includes("vibrato") ? (
+                    <label className="flex items-center gap-1.5 text-[11px]">
+                      <span style={{ color: "var(--studio-ink-muted)" }}>
+                        Vibrato:
+                      </span>
+                      <select
+                        data-testid="inspector-vibrato-style"
+                        value={selectedNote.vibratoStyle ?? "slight"}
+                        onChange={(e) =>
+                          commitEdit(
+                            updateLessonNote(lesson, selectedNote.id, {
+                              vibratoStyle: e.target.value as VibratoStyle,
+                            }),
+                          )
+                        }
+                        className="h-7 rounded-md px-1.5 text-xs"
+                        style={{
+                          backgroundColor: "var(--studio-well)",
+                          border: "1px solid var(--studio-border)",
+                          color: "var(--studio-ink)",
+                        }}
+                      >
+                        <option value="slight">Standard (v)</option>
+                        <option value="wide">Wide (vw)</option>
+                      </select>
+                    </label>
+                  ) : null}
+
+                  {selectedNote.techniques.includes("grace") ? (
+                    <label className="flex items-center gap-1.5 text-[11px]">
+                      <span style={{ color: "var(--studio-ink-muted)" }}>
+                        Grace:
+                      </span>
+                      <select
+                        data-testid="inspector-grace-type"
+                        value={selectedNote.graceType ?? "before_beat"}
+                        onChange={(e) =>
+                          commitEdit(
+                            updateLessonNote(lesson, selectedNote.id, {
+                              graceType: e.target.value as GraceType,
+                            }),
+                          )
+                        }
+                        className="h-7 rounded-md px-1.5 text-xs"
+                        style={{
+                          backgroundColor: "var(--studio-well)",
+                          border: "1px solid var(--studio-border)",
+                          color: "var(--studio-ink)",
+                        }}
+                      >
+                        <option value="before_beat">Before Beat</option>
+                        <option value="on_beat">On Beat</option>
+                      </select>
+                    </label>
+                  ) : null}
+                </div>
               </div>
             </div>
           ) : (

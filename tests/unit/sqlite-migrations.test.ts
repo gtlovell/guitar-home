@@ -27,12 +27,12 @@ describe("SQLite 21-entity migrations & round-trip CRUD", () => {
     const db = await createSqliteAdapter();
     try {
       const firstRun = runMigrations(db);
-      expect(firstRun.applied).toEqual([1]);
-      expect(firstRun.currentVersion).toBe(1);
+      expect(firstRun.applied).toEqual([1, 2]);
+      expect(firstRun.currentVersion).toBe(2);
 
       const secondRun = runMigrations(db);
       expect(secondRun.applied).toEqual([]);
-      expect(secondRun.currentVersion).toBe(1);
+      expect(secondRun.currentVersion).toBe(2);
 
       const tables = db
         .query<{ name: string }>(

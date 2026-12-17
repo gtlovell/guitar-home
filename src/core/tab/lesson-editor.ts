@@ -7,14 +7,20 @@ import {
 } from "../music/constants";
 import {
   LessonDocumentSchema,
+  type BendCurvePoint,
   type FingeringSource,
+  type GraceType,
   type LeftFinger,
   type LessonDocument,
   type LessonNote,
   type LessonSection,
+  type LessonTrack,
+  type LessonTrackInstrument,
   type PracticeCue,
   type RightFinger,
+  type SlideType,
   type Technique,
+  type VibratoStyle,
 } from "../schema/lesson";
 import { beatToTimeSeconds } from "./tempo-sync";
 
@@ -25,6 +31,10 @@ export interface LessonNotePatch {
   fret?: number;
   techniques?: Technique[];
   bendSemitones?: number | undefined;
+  bendCurve?: BendCurvePoint[] | undefined;
+  slideType?: SlideType | undefined;
+  vibratoStyle?: VibratoStyle | undefined;
+  graceType?: GraceType | undefined;
   leftFinger?: LeftFinger | undefined;
   rightFinger?: RightFinger | undefined;
   fingeringSource?: FingeringSource | undefined;
@@ -39,10 +49,95 @@ export interface AddLessonNoteInput {
   fret: number;
   techniques?: Technique[];
   bendSemitones?: number;
+  bendCurve?: BendCurvePoint[];
+  slideType?: SlideType;
+  vibratoStyle?: VibratoStyle;
+  graceType?: GraceType;
   leftFinger?: LeftFinger;
   rightFinger?: RightFinger;
   fingeringSource?: FingeringSource;
   confidence?: number;
+}
+
+export type BendCurvePresetId =
+  | "half_bend"
+  | "whole_bend"
+  | "one_half_bend"
+  | "bend_release"
+  | "pre_bend_release";
+
+export function createBendCurvePreset(preset: BendCurvePresetId): {
+  bendSemitones: number;
+  bendCurve: BendCurvePoint[];
+} {
+  switch (preset) {
+    case "half_bend":
+      return {
+        bendSemitones: 1,
+        bendCurve: [
+          { position: 0, semitones: 0 },
+          { position: 0.4, semitones: 1 },
+          { position: 1, semitones: 1 },
+        ],
+      };
+    case "one_half_bend":
+      return {
+        bendSemitones: 3,
+        bendCurve: [
+          { position: 0, semitones: 0 },
+          { position: 0.45, semitones: 3 },
+          { position: 1, semitones: 3 },
+        ],
+      };
+    case "bend_release":
+      return {
+        bendSemitones: 2,
+        bendCurve: [
+          { position: 0, semitones: 0 },
+          { position: 0.35, semitones: 2 },
+          { position: 0.65, semitones: 2 },
+          { position: 1, semitones: 0 },
+        ],
+      };
+    case "pre_bend_release":
+      return {
+        bendSemitones: 2,
+        bendCurve: [
+          { position: 0, semitones: 2 },
+          { position: 0.45, semitones: 2 },
+          { position: 1, semitones: 0 },
+        ],
+      };
+    case "whole_bend":
+    default:
+      return {
+        bendSemitones: 2,
+        bendCurve: [
+          { position: 0, semitones: 0 },
+          { position: 0.4, semitones: 2 },
+          { position: 1, semitones: 2 },
+        ],
+      };
+  }
+}
+
+function mirrorActiveTrack(
+  lesson: LessonDocument,
+  nextNotes: LessonNote[],
+  nextTuning = lesson.tuning,
+  nextCapo = lesson.capo,
+): LessonDocument["tracks"] {
+  if (!lesson.tracks || lesson.tracks.length === 0) return lesson.tracks;
+  const activeIdx = clamp(
+    lesson.activeTrackIndex ?? 0,
+    0,
+    lesson.tracks.length - 1,
+  );
+  return lesson.tracks.map((track, idx) =>
+    idx === activeIdx
+      ? { ...track, tuning: [...nextTuning], capo: nextCapo, notes: nextNotes }
+      : track,
+  );
 }
 
 export interface LessonEditHistory {
@@ -89,9 +184,19 @@ export function resyncNotesToTempoMap(lesson: LessonDocument): LessonDocument {
       startTime: beatToTimeSeconds(note.startBeat, lesson.tempoMap),
     })),
   );
+  const syncedTracks = lesson.tracks?.map((track) => ({
+    ...track,
+    notes: sortLessonNotes(
+      track.notes.map((note) => ({
+        ...note,
+        startTime: beatToTimeSeconds(note.startBeat, lesson.tempoMap),
+      })),
+    ),
+  }));
   return LessonDocumentSchema.parse({
     ...lesson,
     notes: syncedNotes,
+    ...(syncedTracks ? { tracks: syncedTracks } : {}),
   });
 }
 
@@ -192,10 +297,53 @@ export function updateLessonNote(
         : note.techniques;
 
     const hasBend = nextTechniques.includes("bend");
+    let nextBendCurve = hasBend
+      ? "bendCurve" in patch
+        ? patch.bendCurve
+        : note.bendCurve
+      : undefined;
+    if (nextBendCurve && nextBendCurve.length >= 2) {
+      nextBendCurve = [...nextBendCurve]
+        .map((pt) => ({
+          position: Number(clamp(pt.position, 0, 1).toFixed(3)),
+          semitones: Number(clamp(pt.semitones, 0, 4).toFixed(2)),
+        }))
+        .sort((a, b) => a.position - b.position)
+        .slice(0, 16);
+    }
+
+    const peakFromCurve =
+      nextBendCurve && nextBendCurve.length >= 2
+        ? Math.max(...nextBendCurve.map((p) => p.semitones))
+        : null;
+
     const nextBendSemitones = hasBend
       ? patch.bendSemitones !== undefined
         ? Number(clamp(patch.bendSemitones, 0.5, 4).toFixed(2))
-        : (note.bendSemitones ?? 2)
+        : peakFromCurve !== null && peakFromCurve >= 0.5
+          ? Number(clamp(peakFromCurve, 0.5, 4).toFixed(2))
+          : (note.bendSemitones ?? 2)
+      : undefined;
+
+    const hasSlide = nextTechniques.includes("slide");
+    const nextSlideType = hasSlide
+      ? "slideType" in patch
+        ? patch.slideType
+        : (note.slideType ?? "legato")
+      : undefined;
+
+    const hasVibrato = nextTechniques.includes("vibrato");
+    const nextVibratoStyle = hasVibrato
+      ? "vibratoStyle" in patch
+        ? patch.vibratoStyle
+        : note.vibratoStyle
+      : undefined;
+
+    const hasGrace = nextTechniques.includes("grace");
+    const nextGraceType = hasGrace
+      ? "graceType" in patch
+        ? patch.graceType
+        : note.graceType
       : undefined;
 
     const nextLeftFinger =
@@ -218,7 +366,21 @@ export function updateLessonNote(
       fret: nextFret,
       midiPitch: nextMidi,
       techniques: nextTechniques,
-      ...(nextBendSemitones !== undefined ? { bendSemitones: nextBendSemitones } : { bendSemitones: undefined }),
+      ...(nextBendSemitones !== undefined
+        ? { bendSemitones: nextBendSemitones }
+        : { bendSemitones: undefined }),
+      ...(nextBendCurve !== undefined
+        ? { bendCurve: nextBendCurve }
+        : { bendCurve: undefined }),
+      ...(nextSlideType !== undefined
+        ? { slideType: nextSlideType }
+        : { slideType: undefined }),
+      ...(nextVibratoStyle !== undefined
+        ? { vibratoStyle: nextVibratoStyle }
+        : { vibratoStyle: undefined }),
+      ...(nextGraceType !== undefined
+        ? { graceType: nextGraceType }
+        : { graceType: undefined }),
       ...(nextLeftFinger !== undefined ? { leftFinger: nextLeftFinger } : { leftFinger: undefined }),
       ...(nextRightFinger !== undefined ? { rightFinger: nextRightFinger } : { rightFinger: undefined }),
       ...(nextFingeringSource !== undefined
@@ -228,9 +390,12 @@ export function updateLessonNote(
     };
   });
 
+  const sortedNotes = sortLessonNotes(nextNotes);
+  const nextTracks = mirrorActiveTrack(lesson, sortedNotes);
   return LessonDocumentSchema.parse({
     ...lesson,
-    notes: sortLessonNotes(nextNotes),
+    notes: sortedNotes,
+    ...(nextTracks ? { tracks: nextTracks } : {}),
   });
 }
 
@@ -295,7 +460,19 @@ export function addLessonNote(
     midiPitch,
     techniques,
     ...(techniques.includes("bend")
-      ? { bendSemitones: clamp(input.bendSemitones ?? 2, 0.5, 4) }
+      ? {
+          bendSemitones: clamp(input.bendSemitones ?? 2, 0.5, 4),
+          ...(input.bendCurve ? { bendCurve: input.bendCurve } : {}),
+        }
+      : {}),
+    ...(techniques.includes("slide") && input.slideType
+      ? { slideType: input.slideType }
+      : {}),
+    ...(techniques.includes("vibrato") && input.vibratoStyle
+      ? { vibratoStyle: input.vibratoStyle }
+      : {}),
+    ...(techniques.includes("grace") && input.graceType
+      ? { graceType: input.graceType }
       : {}),
     ...(input.leftFinger !== undefined ? { leftFinger: input.leftFinger } : {}),
     ...(input.rightFinger !== undefined ? { rightFinger: input.rightFinger } : {}),
@@ -303,9 +480,12 @@ export function addLessonNote(
     confidence: Number(clamp(input.confidence ?? 1.0, 0, 1).toFixed(3)),
   };
 
+  const sortedNotes = sortLessonNotes([...lesson.notes, newNote]);
+  const nextTracks = mirrorActiveTrack(lesson, sortedNotes);
   const nextLesson = LessonDocumentSchema.parse({
     ...lesson,
-    notes: sortLessonNotes([...lesson.notes, newNote]),
+    notes: sortedNotes,
+    ...(nextTracks ? { tracks: nextTracks } : {}),
   });
 
   return { lesson: nextLesson, addedNoteId };
@@ -318,9 +498,12 @@ export function deleteLessonNote(
   lesson: LessonDocument,
   noteId: string,
 ): LessonDocument {
+  const remaining = lesson.notes.filter((n) => n.id !== noteId);
+  const nextTracks = mirrorActiveTrack(lesson, remaining);
   return LessonDocumentSchema.parse({
     ...lesson,
-    notes: lesson.notes.filter((n) => n.id !== noteId),
+    notes: remaining,
+    ...(nextTracks ? { tracks: nextTracks } : {}),
   });
 }
 
@@ -475,11 +658,103 @@ export function updateLessonTuningAndCapo(
       midiPitch: nextMidi,
     };
   });
+  const nextTracks = mirrorActiveTrack(lesson, nextNotes, safeTuning, safeCapo);
   return LessonDocumentSchema.parse({
     ...lesson,
     tuning: safeTuning,
     capo: safeCapo,
     notes: nextNotes,
+    ...(nextTracks ? { tracks: nextTracks } : {}),
+  });
+}
+
+/**
+ * Multi-track 4–8 string helpers: ensure a lesson has an initialized tracks array,
+ * switch the active track cleanly, or add a new 4–8 string track.
+ */
+export function ensureLessonTracks(lesson: LessonDocument): LessonTrack[] {
+  if (lesson.tracks && lesson.tracks.length > 0) {
+    return lesson.tracks;
+  }
+  return [
+    {
+      id: "track-1",
+      name:
+        lesson.tuning.length <= 5
+          ? `${lesson.tuning.length}-String Bass`
+          : `${lesson.tuning.length}-String Guitar`,
+      instrument: lesson.tuning.length <= 5 ? "bass" : "guitar",
+      tuning: [...lesson.tuning],
+      capo: lesson.capo,
+      notes: [...lesson.notes],
+    },
+  ];
+}
+
+export function switchLessonTrack(
+  lesson: LessonDocument,
+  trackIndex: number,
+): LessonDocument {
+  const tracks = ensureLessonTracks(lesson);
+  const currentIdx = clamp(lesson.activeTrackIndex ?? 0, 0, tracks.length - 1);
+  // Save latest edits on the currently active track first
+  const syncedTracks = tracks.map((t, idx) =>
+    idx === currentIdx
+      ? { ...t, tuning: [...lesson.tuning], capo: lesson.capo, notes: [...lesson.notes] }
+      : t,
+  );
+  const nextIdx = clamp(Math.round(trackIndex), 0, syncedTracks.length - 1);
+  const target = syncedTracks[nextIdx]!;
+
+  return LessonDocumentSchema.parse({
+    ...lesson,
+    tuning: [...target.tuning],
+    capo: target.capo,
+    notes: sortLessonNotes(target.notes),
+    tracks: syncedTracks,
+    activeTrackIndex: nextIdx,
+  });
+}
+
+export function addLessonTrack(
+  lesson: LessonDocument,
+  input: {
+    name: string;
+    instrument?: LessonTrackInstrument;
+    tuning: readonly number[];
+    capo?: number;
+  },
+): LessonDocument {
+  const existing = ensureLessonTracks(lesson);
+  const currentIdx = clamp(lesson.activeTrackIndex ?? 0, 0, existing.length - 1);
+  const synced = existing.map((t, idx) =>
+    idx === currentIdx
+      ? { ...t, tuning: [...lesson.tuning], capo: lesson.capo, notes: [...lesson.notes] }
+      : t,
+  );
+
+  const safeTuning = [...input.tuning];
+  const safeCapo = Math.round(clamp(input.capo ?? 0, 0, MAX_FRET));
+  const newTrack: LessonTrack = {
+    id: `track-${Date.now().toString(36)}-${synced.length + 1}`,
+    name: input.name.trim() || `Track ${synced.length + 1}`,
+    instrument:
+      input.instrument ?? (safeTuning.length <= 5 ? "bass" : "guitar"),
+    tuning: safeTuning,
+    capo: safeCapo,
+    notes: [],
+  };
+
+  const nextTracks = [...synced, newTrack];
+  const nextIdx = nextTracks.length - 1;
+
+  return LessonDocumentSchema.parse({
+    ...lesson,
+    tuning: safeTuning,
+    capo: safeCapo,
+    notes: [],
+    tracks: nextTracks,
+    activeTrackIndex: nextIdx,
   });
 }
 
