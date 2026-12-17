@@ -21,6 +21,7 @@ import {
 import type { DeviceProfile } from "@/core";
 import { LiveTuner } from "@/components/studio/LiveTuner";
 import { AIProvidersAndUsagePanel } from "@/components/settings/AIProvidersAndUsagePanel";
+import { NamRigPanel } from "@/components/settings/NamRigPanel";
 import { isOpfsAvailable } from "@/lib/storage/opfs-asset-store";
 import {
   ensureStudioAudioContextRunning,
@@ -1316,6 +1317,9 @@ export default function AudioAndSettingsPage() {
           ) : null}
         </section>
       </div>
+
+      {/* M15: Optional Neural Amp Modeler (NAM) & Cab IR Web Audio Rig (LOV-292) */}
+      <NamRigPanel />
 
       {/* M9: Swappable AI Providers (OpenAI, Gemini, xAI, Local) & AIUsage Cost Tracker */}
       <AIProvidersAndUsagePanel

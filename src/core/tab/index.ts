@@ -7,3 +7,5 @@ export * from "./localLessonGenerator";
 export * from "./ascii-tab-parser";
 export * from "./alphatab-score-mapper";
 export * from "./audio-sync-anchors";
+export * from "./glesson-export";
+export * from "./pdf-tab-exporter";

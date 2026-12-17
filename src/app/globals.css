@@ -297,3 +297,19 @@ details.studio-disclosure:not([open])::details-content {
     scroll-behavior: auto !important;
   }
 }
+
+/* Clean printable tablature layout for alphaTab / Lesson Player */
+@media print {
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+
+  main {
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+}

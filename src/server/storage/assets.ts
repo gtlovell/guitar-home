@@ -1,4 +1,9 @@
 import path from "node:path";
+import {
+  DEFAULT_NAM_RIG_CONFIG,
+  NamRigConfigSchema,
+  type NamRigConfig,
+} from "@/core";
 import { NodeFsAssetStore } from "./fs-asset-store";
 import { getDataDirectory } from "./sqlite-adapter";
 
@@ -76,6 +81,7 @@ export function getMimeTypeForVideoPath(filePath: string): string {
 const ACTIVE_DEVICE_PREF_KEY = "settings/active-device-profile.json";
 const AUDIO_DETECTION_SETTINGS_KEY = "settings/audio-detection.json";
 const ML_WORKER_SETTINGS_KEY = "settings/ml-worker.json";
+const NAM_RIG_SETTINGS_KEY = "settings/nam-rig.json";
 
 export async function getConfiguredMlWorkerUrl(): Promise<string> {
   const defaultUrl = process.env.ML_WORKER_URL || "http://127.0.0.1:8765";
@@ -174,4 +180,42 @@ export async function setActiveDeviceProfileId(
   await store.put(ACTIVE_DEVICE_PREF_KEY, new Uint8Array(payload), {
     contentType: "application/json",
   });
+}
+
+export async function getNamRigSettings(): Promise<NamRigConfig> {
+  const store = getServerAssetStore();
+  const asset = await store.get(NAM_RIG_SETTINGS_KEY);
+  if (!asset) return { ...DEFAULT_NAM_RIG_CONFIG };
+  try {
+    const parsed = JSON.parse(Buffer.from(asset.data).toString("utf8")) as unknown;
+    return NamRigConfigSchema.parse(parsed);
+  } catch {
+    return { ...DEFAULT_NAM_RIG_CONFIG };
+  }
+}
+
+export async function setNamRigSettings(
+  partial: Partial<NamRigConfig>,
+): Promise<NamRigConfig> {
+  const current = await getNamRigSettings();
+  const next = NamRigConfigSchema.parse({
+    ...current,
+    ...partial,
+  });
+  const store = getServerAssetStore();
+  const payload = Buffer.from(JSON.stringify(next, null, 2), "utf8");
+  await store.put(NAM_RIG_SETTINGS_KEY, new Uint8Array(payload), {
+    contentType: "application/json",
+  });
+  return next;
+}
+
+export async function resetNamRigSettings(): Promise<NamRigConfig> {
+  const next: NamRigConfig = { ...DEFAULT_NAM_RIG_CONFIG };
+  const store = getServerAssetStore();
+  const payload = Buffer.from(JSON.stringify(next, null, 2), "utf8");
+  await store.put(NAM_RIG_SETTINGS_KEY, new Uint8Array(payload), {
+    contentType: "application/json",
+  });
+  return next;
 }

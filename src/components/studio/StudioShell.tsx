@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, type ReactNode } from "react";
-import type { DeviceProfile } from "@/core";
+import type { DeviceProfile, NamRigConfig } from "@/core";
+import { getNamRigAudioEngine } from "@/lib/audio/nam-rig-engine";
 import { KeyboardShortcutsListener } from "./KeyboardShortcutsListener";
+import { PwaRegistrar } from "./PwaRegistrar";
 import { StudioNavRail } from "./StudioNavRail";
 import { TransportBar } from "./TransportBar";
 import { useTransportClock } from "@/lib/transport/use-transport-clock";
@@ -84,6 +86,19 @@ export function StudioShell({ children }: { children: ReactNode }) {
       } catch {
         // Keep default noise gate if request fails
       }
+
+      // 4. Hydrate optional NAM Rig config ONLY if user previously enabled it (lazy-loaded: zero worklet/CPU when disabled)
+      try {
+        const namRes = await fetch("/api/nam-rig", { cache: "no-store" });
+        if (namRes.ok) {
+          const data = (await namRes.json()) as { config?: NamRigConfig };
+          if (!cancelled && data.config?.enabled) {
+            await getNamRigAudioEngine().applyConfig(data.config);
+          }
+        }
+      } catch {
+        // Keep default disabled NAM rig
+      }
     }
 
     void hydrateStudioState();
@@ -97,11 +112,12 @@ export function StudioShell({ children }: { children: ReactNode }) {
       className="fixed inset-0 flex h-dvh flex-col overflow-hidden"
       style={{ backgroundColor: "var(--studio-bg)", color: "var(--studio-ink)" }}
     >
+      <PwaRegistrar />
       <KeyboardShortcutsListener />
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
         <StudioNavRail />
-        <main className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6 lg:px-8 lg:py-7">
+        <main className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 sm:px-5 sm:py-6 lg:px-8 lg:py-7">
           <div className="mx-auto max-w-[1200px]">{children}</div>
         </main>
       </div>

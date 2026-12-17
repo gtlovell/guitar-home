@@ -11,6 +11,11 @@ const targets = [
     format: "iife",
   },
   {
+    entry: path.join(root, "src/lib/audio/worklets/nam-amp.worklet.ts"),
+    outfile: path.join(root, "public/worklets/nam-amp-processor.js"),
+    format: "iife",
+  },
+  {
     entry: path.join(root, "src/lib/audio/workers/take-analyzer.worker.ts"),
     outfile: path.join(root, "public/workers/take-analyzer.worker.js"),
     format: "iife",

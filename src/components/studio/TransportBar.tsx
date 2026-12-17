@@ -107,15 +107,15 @@ export function TransportBar() {
     <footer
       aria-label="Studio transport"
       data-testid="transport-bar"
-      className="sticky bottom-0 z-40 shrink-0 px-4 py-2.5"
+      className="sticky bottom-0 z-40 shrink-0 px-3 py-2 sm:px-4 sm:py-2.5 print:hidden"
       style={{
         backgroundColor: "var(--studio-rail)",
         borderTop: "1px solid var(--studio-border)",
       }}
     >
-      <div className="mx-auto flex flex-wrap items-center justify-between gap-x-5 gap-y-2.5">
+      <div className="mx-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         {/* Left: Playback controls + Active material */}
-        <div className="flex min-w-[230px] items-center gap-3">
+        <div className="flex min-w-0 items-center gap-2.5 sm:min-w-[230px] sm:gap-3">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -186,7 +186,7 @@ export function TransportBar() {
         </div>
 
         {/* Center: Timeline scrubber + A/B loop controls */}
-        <div className="flex min-w-[260px] flex-1 items-center gap-3">
+        <div className="flex min-w-[160px] flex-1 items-center gap-2 sm:min-w-[260px] sm:gap-3">
           <span
             data-testid="transport-time"
             className="w-11 shrink-0 text-right font-mono text-xs tabular-nums"
@@ -301,7 +301,7 @@ export function TransportBar() {
         </div>
 
         {/* Right: Speed 25-100%, Metronome, Live DI Meter, Active DeviceProfile badge */}
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="hidden flex-wrap items-center gap-3 sm:flex">
           {/* Speed slider (25%-100%) */}
           <div className="flex items-center gap-2">
             <label

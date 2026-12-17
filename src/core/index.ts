@@ -11,6 +11,7 @@ export * from "./audio/latency-calibration";
 export * from "./audio/stem-separator";
 export * from "./audio/tempo-map";
 export * from "./audio/metronome-scheduler";
+export * from "./audio/nam-rig";
 export * from "./dsp";
 export * from "./analysis";
 export * from "./tab";

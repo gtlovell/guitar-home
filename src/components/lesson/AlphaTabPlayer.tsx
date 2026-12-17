@@ -3,14 +3,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Download,
+  FileText,
+  Flame,
   Gauge,
+  Printer,
   Repeat,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import {
+  buildLessonExportSlug,
+  exportLessonToTabPdf,
   getBarRangeTimeBounds,
   lessonToAlphaTex,
+  serializeGlessonDocument,
   timeSecondsToBeat,
   type AlphaTexBarMeta,
   type EvaluatedNoteResult,
@@ -21,6 +28,7 @@ import {
   ensureStudioAudioContextRunning,
   getStudioAudioContext,
 } from "@/lib/audio/audio-context";
+import { getNamRigAudioEngine } from "@/lib/audio/nam-rig-engine";
 import { useTransportStore } from "@/lib/transport/transport-store";
 
 interface RenderedBarRect {
@@ -165,7 +173,10 @@ function playArticulatedPreviewNote(note: LessonNote, durationSec: number): void
 
   osc.connect(filter);
   filter.connect(gain);
-  gain.connect(ctx.destination);
+  // Route through optional lazy-loaded NAM Amp & Cab IR chain when enabled for Tab Synth;
+  // otherwise direct to ctx.destination with zero NAM overhead.
+  const dest = getNamRigAudioEngine().getTabSynthDestination(ctx);
+  gain.connect(dest);
 
   osc.start(now);
   osc.stop(now + effectiveDur + 0.03);
@@ -197,6 +208,87 @@ export function AlphaTabPlayer({
   const [loopEndBar, setLoopEndBar] = useState<number>(Math.min(2, lesson.tempoMap.beats.length > 0 ? 2 : 1));
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [synthPreviewEnabled, setSynthPreviewEnabled] = useState<boolean>(false);
+  const [namRigForTab, setNamRigForTab] = useState<boolean>(() =>
+    getNamRigAudioEngine().isActiveForTabSynth(),
+  );
+  const [exportFeedback, setExportFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    const engine = getNamRigAudioEngine();
+    setNamRigForTab(engine.isActiveForTabSynth());
+    return engine.subscribe(() => {
+      setNamRigForTab(engine.isActiveForTabSynth());
+    });
+  }, []);
+
+  const handleToggleNamForTab = useCallback(async () => {
+    const engine = getNamRigAudioEngine();
+    const next = !engine.isActiveForTabSynth();
+    await ensureStudioAudioContextRunning();
+    const applied = await engine.applyConfig(
+      next
+        ? { enabled: true, bypass: false, routeTabSynth: true }
+        : { routeTabSynth: false },
+    );
+    setNamRigForTab(engine.isActiveForTabSynth());
+    if (next && !synthPreviewEnabled) {
+      setSynthPreviewEnabled(true);
+    }
+    void fetch("/api/nam-rig", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(applied),
+    }).catch(() => undefined);
+  }, [synthPreviewEnabled]);
+
+  const triggerBlobDownload = useCallback(
+    (blob: Blob, filename: string, message: string) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportFeedback(message);
+    },
+    [],
+  );
+
+  const handleExportGlesson = useCallback(() => {
+    const json = serializeGlessonDocument(lesson);
+    const filename = `${buildLessonExportSlug(lesson.title)}.glesson`;
+    triggerBlobDownload(
+      new Blob([json], { type: "application/json;charset=utf-8" }),
+      filename,
+      `Exported ${filename} (open .glesson v1.0.0 schema).`,
+    );
+  }, [lesson, triggerBlobDownload]);
+
+  const handleExportPdfTab = useCallback(() => {
+    const pdfBytes = exportLessonToTabPdf(lesson);
+    const filename = `${buildLessonExportSlug(lesson.title)}-tab.pdf`;
+    triggerBlobDownload(
+      new Blob([new Uint8Array(pdfBytes)], { type: "application/pdf" }),
+      filename,
+      `Exported printable PDF tablature (${filename}).`,
+    );
+  }, [lesson, triggerBlobDownload]);
+
+  const handlePrintTab = useCallback(() => {
+    if (apiRef.current && typeof apiRef.current.print === "function") {
+      try {
+        apiRef.current.print();
+        return;
+      } catch {
+        // Fall back to window.print()
+      }
+    }
+    if (typeof window !== "undefined") {
+      window.print();
+    }
+  }, []);
 
   // Authoritative transport state
   const currentTime = useTransportStore((s) => s.currentTime);
@@ -672,8 +764,103 @@ export function AlphaTabPlayer({
             )}
             <span>Tab Synth</span>
           </button>
+
+          <button
+            type="button"
+            data-testid="lesson-nam-rig-toggle"
+            aria-pressed={namRigForTab}
+            onClick={() => void handleToggleNamForTab()}
+            title="Route Tab Synth preview through optional NAM Amp & Cab IR rig"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+            style={{
+              backgroundColor: namRigForTab
+                ? "var(--studio-primary)"
+                : "var(--studio-rail)",
+              border: `1px solid ${
+                namRigForTab ? "var(--studio-primary)" : "var(--studio-border)"
+              }`,
+              color: namRigForTab
+                ? "var(--studio-primary-fg)"
+                : "var(--studio-ink-secondary)",
+            }}
+          >
+            <Flame aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>NAM Amp</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="lesson-export-glesson-btn"
+            onClick={handleExportGlesson}
+            title="Export lesson to Guitar Lessons open .glesson JSON format"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+            style={{
+              backgroundColor: "var(--studio-rail)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-ink)",
+            }}
+          >
+            <Download aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>.glesson</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="lesson-export-pdf-btn"
+            onClick={handleExportPdfTab}
+            title="Export printable vector PDF tablature with articulations and section headers"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+            style={{
+              backgroundColor: "var(--studio-rail)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-ink)",
+            }}
+          >
+            <FileText aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>PDF Tab</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="lesson-print-tab-btn"
+            onClick={handlePrintTab}
+            aria-label="Print tablature"
+            title="Print score sheet"
+            className="inline-flex h-8 items-center justify-center rounded-md px-2 text-xs font-medium"
+            style={{
+              backgroundColor: "var(--studio-rail)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-ink-secondary)",
+            }}
+          >
+            <Printer aria-hidden="true" className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
+
+      {exportFeedback ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="lesson-export-status"
+          className="flex items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-xs"
+          style={{
+            backgroundColor: "var(--studio-accent-soft)",
+            border: "1px solid var(--studio-accent)",
+            color: "var(--studio-ink)",
+          }}
+        >
+          <span>{exportFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setExportFeedback(null)}
+            className="text-[11px] underline"
+            style={{ color: "var(--studio-accent)" }}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       {/* Interactive Bar Strip: Click-to-Seek + Bar-Range Loop + Auto-scroll */}
       <div

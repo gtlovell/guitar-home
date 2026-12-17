@@ -19,6 +19,7 @@ import {
   getBrowserAudioDiagnostics,
   getStudioAudioContext,
 } from "./audio-context";
+import { getNamRigAudioEngine } from "./nam-rig-engine";
 
 export interface AudioInputDeviceOption {
   deviceId: string;
@@ -213,10 +214,13 @@ export class DryDiInputManager {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private splitterNode: ChannelSplitterNode | null = null;
   private inputGainNode: GainNode | null = null;
+  private monitorSourceBus: GainNode | null = null;
   private monitorGainNode: GainNode | null = null;
   private captureWorkletNode: AudioWorkletNode | null = null;
   private silentSinkGain: GainNode | null = null;
   private workletRegisteredContexts = new WeakSet<AudioContext>();
+  private namRigUnsub: (() => void) | null = null;
+  private routedNamOutputNode: AudioNode | null = null;
 
   private activeDeviceId = "";
   private activeChannel = 0; // 0-indexed (UI shows 1..4)
@@ -564,22 +568,66 @@ export class DryDiInputManager {
     const inputGain = ctx.createGain();
     inputGain.gain.value = this.inputGainLinear;
 
+    // Monitor branch sits strictly AFTER the dry-DI detection split on `inputGain`,
+    // so optional NAM amp/cab distortion can never reach the pitch/onset worklet or WAV recorder.
+    const monitorSourceBus = ctx.createGain();
+    monitorSourceBus.gain.value = 1;
+
     const monitorGain = ctx.createGain();
     monitorGain.gain.value = this.directMonitorEnabled ? 1 : 0;
 
     source.connect(splitter);
     splitter.connect(inputGain, safeChannel, 0);
-    inputGain.connect(monitorGain);
+    inputGain.connect(monitorSourceBus);
     monitorGain.connect(ctx.destination);
 
     this.sourceNode = source;
     this.splitterNode = splitter;
     this.inputGainNode = inputGain;
+    this.monitorSourceBus = monitorSourceBus;
     this.monitorGainNode = monitorGain;
 
     await this.attachCaptureWorklet(ctx, inputGain);
+    this.syncMonitorRoutingWithNamRig();
+
+    // Re-route live monitoring automatically if the user toggles the optional NAM Rig or Bypass
+    this.namRigUnsub?.();
+    this.namRigUnsub = getNamRigAudioEngine().subscribe(() => {
+      this.syncMonitorRoutingWithNamRig();
+    });
 
     return this.getActiveTrackSettings();
+  }
+
+  /**
+   * Routes the live monitor path either directly (`monitorSourceBus -> monitorGainNode`)
+   * or through the optional lazy-loaded NAM Amp & Cab IR chain, while keeping the
+   * pre-amp dry DI detection tap (`inputGainNode -> captureWorkletNode`) completely untouched.
+   */
+  public syncMonitorRoutingWithNamRig(): void {
+    if (!this.monitorSourceBus || !this.monitorGainNode) return;
+    try {
+      this.monitorSourceBus.disconnect();
+    } catch {
+      // Ignore
+    }
+    if (this.routedNamOutputNode) {
+      try {
+        this.routedNamOutputNode.disconnect(this.monitorGainNode);
+      } catch {
+        // Ignore
+      }
+      this.routedNamOutputNode = null;
+    }
+
+    const namNodes = getNamRigAudioEngine().getDiMonitorNodes();
+    if (namNodes) {
+      this.monitorSourceBus.connect(namNodes.inputNode);
+      namNodes.outputNode.connect(this.monitorGainNode);
+      this.routedNamOutputNode = namNodes.outputNode;
+    } else {
+      this.monitorSourceBus.connect(this.monitorGainNode);
+    }
   }
 
   private async attachCaptureWorklet(
@@ -1043,8 +1091,19 @@ export class DryDiInputManager {
     } catch {
       // Ignore
     }
+    this.namRigUnsub?.();
+    this.namRigUnsub = null;
+    if (this.routedNamOutputNode && this.monitorGainNode) {
+      try {
+        this.routedNamOutputNode.disconnect(this.monitorGainNode);
+      } catch {
+        // Ignore
+      }
+    }
+    this.routedNamOutputNode = null;
     try {
       this.silentSinkGain?.disconnect();
+      this.monitorSourceBus?.disconnect();
       this.monitorGainNode?.disconnect();
       this.inputGainNode?.disconnect();
       this.splitterNode?.disconnect();
@@ -1061,6 +1120,7 @@ export class DryDiInputManager {
     this.sourceNode = null;
     this.splitterNode = null;
     this.inputGainNode = null;
+    this.monitorSourceBus = null;
     this.monitorGainNode = null;
     this.captureWorkletNode = null;
     this.silentSinkGain = null;

@@ -11,6 +11,7 @@ import {
   Menu,
   Music2,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Video,
   X,
@@ -46,6 +47,12 @@ export const STUDIO_NAV_ROUTES: readonly NavRouteItem[] = [
     label: "Progress",
     shortLabel: "Progress",
     icon: Compass,
+  },
+  {
+    href: "/mobile",
+    label: "Mobile Companion",
+    shortLabel: "Mobile",
+    icon: Smartphone,
   },
   {
     href: "/settings",
@@ -147,7 +154,7 @@ export function StudioNavRail() {
     <>
       {/* Mobile / narrow viewport top bar */}
       <header
-        className="flex items-center justify-between px-4 py-3 lg:hidden"
+        className="flex items-center justify-between gap-2 px-4 py-2.5 lg:hidden print:hidden"
         style={{
           backgroundColor: "var(--studio-rail)",
           borderBottom: "1px solid var(--studio-border)",
@@ -155,11 +162,11 @@ export function StudioNavRail() {
       >
         <Link
           href="/"
-          className="flex items-center gap-2.5 text-sm font-semibold tracking-tight"
+          className="flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight"
           style={{ color: "var(--studio-ink)" }}
         >
           <span
-            className="flex h-7 w-7 items-center justify-center rounded-md"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
             style={{
               backgroundColor: "var(--studio-primary)",
               color: "var(--studio-primary-fg)",
@@ -167,36 +174,63 @@ export function StudioNavRail() {
           >
             <AudioWaveform aria-hidden="true" className="h-4 w-4" />
           </span>
-          <span>Guitar Home</span>
+          <span className="truncate">Guitar Home</span>
         </Link>
 
-        <button
-          type="button"
-          onClick={() => setMobileMenuOpen((v) => !v)}
-          aria-expanded={mobileMenuOpen}
-          aria-controls="mobile-studio-nav"
-          aria-label={mobileMenuOpen ? "Close navigation" : "Open navigation"}
-          className="inline-flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium"
-          style={{
-            backgroundColor: "var(--studio-surface)",
-            border: "1px solid var(--studio-border)",
-            color: "var(--studio-ink)",
-          }}
-        >
-          {mobileMenuOpen ? (
-            <X aria-hidden="true" className="h-4 w-4" />
-          ) : (
-            <Menu aria-hidden="true" className="h-4 w-4" />
-          )}
-          <span>Menu</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Link
+            href="/mobile"
+            aria-current={pathname === "/mobile" ? "page" : undefined}
+            data-testid="mobile-header-companion-link"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium"
+            style={{
+              backgroundColor:
+                pathname === "/mobile"
+                  ? "var(--studio-primary)"
+                  : "var(--studio-surface)",
+              border: `1px solid ${
+                pathname === "/mobile"
+                  ? "var(--studio-primary)"
+                  : "var(--studio-border)"
+              }`,
+              color:
+                pathname === "/mobile"
+                  ? "var(--studio-primary-fg)"
+                  : "var(--studio-ink)",
+            }}
+          >
+            <Smartphone aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>Companion</span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-studio-nav"
+            aria-label={mobileMenuOpen ? "Close navigation" : "Open navigation"}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium"
+            style={{
+              backgroundColor: "var(--studio-surface)",
+              border: "1px solid var(--studio-border)",
+              color: "var(--studio-ink)",
+            }}
+          >
+            {mobileMenuOpen ? (
+              <X aria-hidden="true" className="h-4 w-4" />
+            ) : (
+              <Menu aria-hidden="true" className="h-4 w-4" />
+            )}
+            <span>Menu</span>
+          </button>
+        </div>
       </header>
 
       {mobileMenuOpen ? (
         <nav
           id="mobile-studio-nav"
           aria-label="Mobile studio navigation"
-          className="px-3 py-3 lg:hidden"
+          className="px-3 py-3 lg:hidden print:hidden"
           style={{
             backgroundColor: "var(--studio-rail)",
             borderBottom: "1px solid var(--studio-border)",
@@ -211,7 +245,7 @@ export function StudioNavRail() {
 
       {/* Desktop persistent left navigation rail */}
       <aside
-        className="hidden lg:flex lg:w-[236px] lg:shrink-0 lg:flex-col lg:justify-between lg:overflow-y-auto"
+        className="hidden lg:flex lg:w-[236px] lg:shrink-0 lg:flex-col lg:justify-between lg:overflow-y-auto print:hidden"
         style={{
           backgroundColor: "var(--studio-rail)",
           borderRight: "1px solid var(--studio-border)",
