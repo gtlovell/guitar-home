@@ -20,11 +20,13 @@ import type {
   DailyPlanBlock,
   DailyPracticePlan,
   EndOfSessionSummary,
+  PersistedCoachReview,
   PracticeConsistencyMetrics,
   PracticeSession,
   ReviewItemUrgency,
   WeakSpotInsight,
 } from "@/core";
+import { AIPracticeCoachPanel } from "@/components/coach/AIPracticeCoachPanel";
 
 interface TodayApiResponse {
   plan: DailyPracticePlan;
@@ -33,6 +35,7 @@ interface TodayApiResponse {
   weakSpots: WeakSpotInsight[];
   activeSession: PracticeSession | null;
   reviewQueue: Array<ReviewItemUrgency & { label: string }>;
+  latestCoachReview?: PersistedCoachReview | null;
 }
 
 const BLOCK_ICONS: Record<DailyPlanBlock["kind"], typeof Activity> = {
@@ -239,6 +242,20 @@ export function TodayDailyPlanClient() {
                 {plan.completedBlockCount}/{plan.totalBlockCount} blocks complete
               </span>
             ) : null}
+            {plan?.coachAdjustment ? (
+              <span
+                data-testid="today-coach-plan-active-badge"
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] font-medium"
+                style={{
+                  backgroundColor: "oklch(0.22 0.06 45)",
+                  border: "1px solid var(--studio-primary)",
+                  color: "var(--studio-primary-text)",
+                }}
+              >
+                <Sparkles aria-hidden="true" className="h-3 w-3" />
+                <span>AI Coach Adjusted</span>
+              </span>
+            ) : null}
           </div>
           <span
             className="font-mono text-xs tabular-nums"
@@ -327,6 +344,21 @@ export function TodayDailyPlanClient() {
                       {block.durationMinutes} min
                     </span>
                   </div>
+
+                  {block.coachAdjusted ? (
+                    <div
+                      data-testid={`today-block-coach-badge-${block.kind}`}
+                      className="inline-flex w-fit items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums"
+                      style={{
+                        backgroundColor: "oklch(0.22 0.06 45)",
+                        border: "1px solid var(--studio-primary)",
+                        color: "var(--studio-primary-text)",
+                      }}
+                    >
+                      <Sparkles aria-hidden="true" className="h-2.5 w-2.5" />
+                      <span>{block.badgeText}</span>
+                    </div>
+                  ) : null}
 
                   <div className="flex items-start gap-2">
                     <Icon
@@ -565,6 +597,23 @@ export function TodayDailyPlanClient() {
           </div>
         )}
       </section>
+
+      {/* Measured AI Practice Coach (M13 / LOV-290) */}
+      <AIPracticeCoachPanel
+        compact
+        onPlanUpdated={({ plan: nextPlan, summary: nextSummary, coachReview }) => {
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  plan: nextPlan,
+                  summary: nextSummary,
+                  latestCoachReview: coachReview,
+                }
+              : prev,
+          );
+        }}
+      />
 
       {/* End-of-Session Summary Card */}
       {showSummaryCard && summary ? (

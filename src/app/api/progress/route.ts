@@ -29,5 +29,7 @@ export async function GET() {
     averageOverallScore: snapshot.analytics.averageOverallScore,
     reviewQueue: snapshot.reviewQueue,
     dueReviewCount: snapshot.reviewQueue.filter((r) => r.isDue).length,
+    latestCoachReview: snapshot.latestCoachReview,
+    coachReviews: snapshot.coachReviews.slice(0, 10),
   });
 }

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   ApprovedAIProviderSchema,
+  estimateCoachCost,
   estimateMultimodalJobCost,
   estimateProposeFixCost,
   getDefaultModelForProvider,
@@ -11,12 +12,14 @@ import { getAIProviderSettings, getAIProviderStatuses } from "@/server/ai/servic
 export const dynamic = "force-dynamic";
 
 interface EstimateRequestBody {
-  kind: "multimodal_lesson" | "propose_fix";
+  kind: "multimodal_lesson" | "propose_fix" | "coach";
   durationSeconds?: number;
   maxChunkSeconds?: number;
   videoFrameCount?: number;
   noteCount?: number;
   hintLength?: number;
+  metricCount?: number;
+  attemptCount?: number;
   provider?: ApprovedAIProvider;
   model?: string;
 }
@@ -47,21 +50,28 @@ export async function POST(request: Request) {
     const durationSeconds = Math.max(0.5, Number(body.durationSeconds) || 8);
 
     const estimate =
-      body.kind === "propose_fix"
-        ? estimateProposeFixCost({
+      body.kind === "coach"
+        ? estimateCoachCost({
             provider,
             model,
-            durationSeconds,
-            noteCount: Math.max(1, Number(body.noteCount) || 6),
-            hintLength: Math.max(0, Number(body.hintLength) || 0),
+            metricCount: body.metricCount,
+            attemptCount: body.attemptCount,
           })
-        : estimateMultimodalJobCost({
-            provider,
-            model,
-            durationSeconds,
-            maxChunkSeconds: body.maxChunkSeconds,
-            videoFrameCount: body.videoFrameCount,
-          });
+        : body.kind === "propose_fix"
+          ? estimateProposeFixCost({
+              provider,
+              model,
+              durationSeconds,
+              noteCount: Math.max(1, Number(body.noteCount) || 6),
+              hintLength: Math.max(0, Number(body.hintLength) || 0),
+            })
+          : estimateMultimodalJobCost({
+              provider,
+              model,
+              durationSeconds,
+              maxChunkSeconds: body.maxChunkSeconds,
+              videoFrameCount: body.videoFrameCount,
+            });
 
     const statusInfo =
       getAIProviderStatuses().find((p) => p.provider === provider) ?? null;

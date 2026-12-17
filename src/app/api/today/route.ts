@@ -15,5 +15,6 @@ export async function GET() {
     weakSpots: snapshot.analytics.weakSpots,
     activeSession: snapshot.todaySession,
     reviewQueue: snapshot.reviewQueue,
+    latestCoachReview: snapshot.latestCoachReview,
   });
 }

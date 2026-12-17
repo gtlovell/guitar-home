@@ -245,6 +245,48 @@ dialog.studio-dialog::backdrop {
   border-radius: 999px;
 }
 
+/* Native accessible disclosure / accordion styling per Modern Web Guidance */
+details.studio-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  cursor: pointer;
+}
+
+details.studio-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.studio-disclosure > summary::before {
+  content: "▸";
+  display: inline-block;
+  flex-shrink: 0;
+  color: var(--studio-accent);
+  transition: transform 180ms ease;
+}
+
+details.studio-disclosure[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+details.studio-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.studio-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.studio-disclosure::details-content {
+    transition: block-size 220ms ease-in-out, content-visibility 220ms ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

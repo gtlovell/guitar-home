@@ -6,3 +6,4 @@ export * from "./adapters/local";
 export * from "./service";
 export * from "./multimodal-lesson";
 export * from "./propose-fix";
+export * from "./coach";

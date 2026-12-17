@@ -188,7 +188,7 @@ export function TechniqueDrillsStudio() {
   const setGapMuteBars = useTransportStore((s) => s.setGapMuteBars);
   const setMetronomeEnabled = useTransportStore((s) => s.setMetronomeEnabled);
 
-  // Hydrate optional deep-link query params (?tab=bend|vibrato|legato|timing&speed=80)
+  // Hydrate optional deep-link query params (?tab=bend|vibrato|legato|timing|rhythm|chord_vocabulary&speed=80&tempo=104)
   useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
@@ -206,6 +206,16 @@ export function TechniqueDrillsStudio() {
     const speedParam = Number(params.get("speed"));
     if (Number.isFinite(speedParam) && speedParam >= 25 && speedParam <= 100) {
       setSpeed(Math.round(speedParam));
+    }
+    const tempoParam = Number(params.get("tempo"));
+    if (Number.isFinite(tempoParam) && tempoParam >= 40 && tempoParam <= 260) {
+      const clampedBpm = Math.round(tempoParam);
+      setBendConfig((prev) => ({ ...prev, bpm: clampedBpm }));
+      setVibratoConfig((prev) => ({ ...prev, bpm: clampedBpm }));
+      setLegatoConfig((prev) => ({ ...prev, bpm: clampedBpm }));
+      setTimingConfig((prev) => ({ ...prev, bpm: clampedBpm }));
+      setRhythmConfig((prev) => ({ ...prev, bpm: clampedBpm }));
+      setChordConfig((prev) => ({ ...prev, bpm: clampedBpm }));
     }
   }, [setSpeed]);
 

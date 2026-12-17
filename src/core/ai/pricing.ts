@@ -273,6 +273,41 @@ export function estimateProposeFixCost(params: {
 }
 
 /**
+ * Pre-flight cost estimate before running a post-session Measured AI Practice Coach review.
+ */
+export function estimateCoachCost(params: {
+  provider: ApprovedAIProvider;
+  model?: string | null;
+  metricCount?: number;
+  attemptCount?: number;
+}): AIJobCostEstimate {
+  const spec = getModelSpec(params.provider, params.model);
+  const metricCount = Math.max(4, Math.round(params.metricCount ?? 18));
+  const attemptCount = Math.max(1, Math.round(params.attemptCount ?? 4));
+
+  // System prompt + verified telemetry catalog + structured output schema instructions
+  const estimatedInputTokens = 580 + metricCount * 28 + attemptCount * 24;
+  const estimatedOutputTokens = 420;
+  const estimatedCostUsd = calculateAICostUsd(
+    spec.provider,
+    spec.id,
+    estimatedInputTokens,
+    estimatedOutputTokens,
+  );
+
+  return {
+    provider: spec.provider,
+    model: spec.id,
+    chunkCount: 1,
+    durationSeconds: 0,
+    estimatedInputTokens,
+    estimatedOutputTokens,
+    estimatedCostUsd,
+    audioCapable: spec.supportsAudio,
+  };
+}
+
+/**
  * Formats USD cost cleanly for Settings and Lesson headers (shows 4 decimals for small sub-cent jobs).
  */
 export function formatUsdCost(usd: number): string {

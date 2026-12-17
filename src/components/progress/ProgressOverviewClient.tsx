@@ -23,6 +23,7 @@ import type {
   TechniqueTrendPoint,
   WeakSpotInsight,
 } from "@/core";
+import { AIPracticeCoachPanel } from "@/components/coach/AIPracticeCoachPanel";
 import {
   AttemptDetailDialog,
   type DrilldownAttemptItem,
@@ -450,6 +451,9 @@ export function ProgressOverviewClient() {
           </Link>
         </div>
       </section>
+
+      {/* Measured AI Practice Coach (M13 / LOV-290) */}
+      <AIPracticeCoachPanel sessions={data?.sessions} />
 
       {/* Visual Charts Row: Skill Balance Radar + Multi-Week Technique Trends */}
       {data ? (

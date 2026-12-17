@@ -1,4 +1,5 @@
 import {
+  PersistedCoachReviewSchema,
   buildDailyPracticePlan,
   computeProgressAnalytics,
   evaluateTempoProgressionCue,
@@ -9,6 +10,7 @@ import {
   type AttemptScore,
   type Drill,
   type NoteResult,
+  type PersistedCoachReview,
   type PracticeSession,
   type ReviewItem,
   type TempoProgressionCue,
@@ -173,6 +175,22 @@ export function loadStudioProgressSnapshot(
       )
     : [];
 
+  // Collect persisted AI Practice Coach reviews from PracticeSession.plan_json
+  const coachReviews: PersistedCoachReview[] = [];
+  for (const session of sessions) {
+    const rawCoach = session.plan_json?.coachReview;
+    if (!rawCoach) continue;
+    const parsedCoach = PersistedCoachReviewSchema.safeParse(rawCoach);
+    if (parsedCoach.success) {
+      coachReviews.push(parsedCoach.data);
+    }
+  }
+  coachReviews.sort((a, b) => b.generatedAt.localeCompare(a.generatedAt));
+
+  const latestCoachReview = coachReviews[0] ?? null;
+  const activeAppliedCoachReview =
+    coachReviews.find((r) => r.appliedToTodayPlan) ?? null;
+
   const daily = buildDailyPracticePlan({
     sessions,
     attempts: analyticsRecords,
@@ -185,6 +203,7 @@ export function loadStudioProgressSnapshot(
     progressions,
     phrases,
     manualCompletedBlockIds,
+    coachReview: activeAppliedCoachReview,
     nowIso,
   });
 
@@ -206,9 +225,12 @@ export function loadStudioProgressSnapshot(
     skillSnapshots,
     latestBySkill,
     enrichedAttempts,
+    analyticsRecords,
     analytics,
     todaySession,
     daily,
+    latestCoachReview,
+    coachReviews,
   };
 }
 

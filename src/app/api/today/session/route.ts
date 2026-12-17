@@ -117,6 +117,7 @@ export async function POST(request: Request) {
       consistency: snapshot.analytics.consistency,
       activeSession: snapshot.todaySession,
       reviewQueue: snapshot.reviewQueue,
+      latestCoachReview: snapshot.latestCoachReview,
     });
   } catch (error) {
     const message =

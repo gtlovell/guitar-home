@@ -9,6 +9,10 @@
  * Zero React, Next.js, DOM, or Node-only dependencies.
  */
 
+import type {
+  CoachPlanAdjustment,
+  PersistedCoachReview,
+} from "../ai/coach";
 import {
   computeProgressAnalytics,
   evaluateTempoProgressionCue,
@@ -17,6 +21,7 @@ import {
   type TempoProgressionCue,
 } from "../analytics";
 import type {
+  ApprovedAIProvider,
   Drill,
   Lesson,
   Loop,
@@ -51,6 +56,20 @@ export interface DailyPlanBlock {
   targetId?: string;
   tempoCue: TempoProgressionCue | null;
   badgeText: string;
+  coachAdjusted?: boolean;
+  coachTargetTempoBpm?: number | null;
+  coachTargetSpeedPercent?: number | null;
+}
+
+export interface DailyPlanCoachAdjustment {
+  reviewId: string;
+  sessionId: string | null;
+  generatedAt: string;
+  provider: ApprovedAIProvider;
+  model: string;
+  headline: string;
+  appliedBlockIds: string[];
+  adjustments: CoachPlanAdjustment[];
 }
 
 export interface DailyReviewQueueEntry {
@@ -76,6 +95,7 @@ export interface DailyPracticePlan {
   blocks: DailyPlanBlock[];
   dueReviews: DailyReviewQueueEntry[];
   upcomingReviews: DailyReviewQueueEntry[];
+  coachAdjustment: DailyPlanCoachAdjustment | null;
 }
 
 export interface UpdatedReviewScheduleRow {
@@ -118,6 +138,8 @@ export interface DailyPlanBuilderInput {
   phrases: readonly Phrase[];
   /** Block IDs manually checked off in today's session plan_json. */
   manualCompletedBlockIds?: readonly string[];
+  /** Optional applied AI Practice Coach review whose nextSessionPlan feeds into Today's blocks. */
+  coachReview?: PersistedCoachReview | null;
   nowIso?: string;
 }
 
@@ -242,6 +264,101 @@ function buildTargetHref(
   return speedPercent && speedPercent < 100
     ? `/songs?speed=${speedPercent}`
     : "/songs";
+}
+
+function buildCoachAdjustmentHref(
+  adj: CoachPlanAdjustment,
+  fallbackHref: string,
+): string {
+  const params = new URLSearchParams();
+  if (adj.targetTempoBpm !== null && adj.targetTempoBpm !== undefined) {
+    params.set("tempo", String(Math.round(adj.targetTempoBpm)));
+  }
+  if (
+    adj.targetSpeedPercent !== null &&
+    adj.targetSpeedPercent !== undefined &&
+    adj.targetSpeedPercent < 100
+  ) {
+    params.set("speed", String(Math.round(adj.targetSpeedPercent)));
+  }
+  const extraQuery = params.toString();
+
+  if (adj.drillType) {
+    if (adj.drillType === "call_response") {
+      return extraQuery
+        ? `/improv?mode=call-response&${extraQuery}`
+        : "/improv?mode=call-response";
+    }
+    if (adj.drillType === "ear") {
+      return extraQuery ? `/improv?mode=ear&${extraQuery}` : "/improv?mode=ear";
+    }
+    return extraQuery
+      ? `/drills?tab=${adj.drillType}&${extraQuery}`
+      : `/drills?tab=${adj.drillType}`;
+  }
+
+  if (adj.targetType === "phrase") {
+    return extraQuery ? `/improv?${extraQuery}` : "/improv";
+  }
+  if (adj.targetType === "lesson" || adj.targetType === "song") {
+    return extraQuery ? `/songs?${extraQuery}` : "/songs";
+  }
+
+  if (!extraQuery) return fallbackHref;
+  return fallbackHref.includes("?")
+    ? `${fallbackHref}&${extraQuery}`
+    : `${fallbackHref}?${extraQuery}`;
+}
+
+function applyCoachAdjustmentToBlock(
+  block: DailyPlanBlock,
+  adj: CoachPlanAdjustment,
+): DailyPlanBlock {
+  const drillLabel = adj.drillType
+    ? DRILL_TAB_LABELS[adj.drillType] ?? adj.drillType
+    : null;
+  const tempoSuffixParts: string[] = [];
+  if (adj.targetTempoBpm !== null && adj.targetTempoBpm !== undefined) {
+    tempoSuffixParts.push(`${Math.round(adj.targetTempoBpm)} BPM`);
+  }
+  if (
+    adj.targetSpeedPercent !== null &&
+    adj.targetSpeedPercent !== undefined
+  ) {
+    tempoSuffixParts.push(`${Math.round(adj.targetSpeedPercent)}% speed`);
+  }
+  const tempoSuffix =
+    tempoSuffixParts.length > 0 ? ` · ${tempoSuffixParts.join(" · ")}` : "";
+
+  const ctaLabel =
+    adj.targetTempoBpm !== null && adj.targetTempoBpm !== undefined
+      ? `Practice @ ${Math.round(adj.targetTempoBpm)} BPM`
+      : adj.targetSpeedPercent !== null &&
+          adj.targetSpeedPercent !== undefined &&
+          adj.targetSpeedPercent < 100
+        ? `Practice at ${Math.round(adj.targetSpeedPercent)}%`
+        : drillLabel
+          ? `Open ${drillLabel}`
+          : block.ctaLabel;
+
+  return {
+    ...block,
+    title: adj.title,
+    subtitle: `Coach Plan · ${drillLabel ?? block.kind}${tempoSuffix}`,
+    detail: adj.rationale,
+    durationMinutes: Math.max(5, Math.round(adj.durationMinutes)),
+    href: buildCoachAdjustmentHref(adj, block.href),
+    ctaLabel,
+    targetType: adj.targetType ?? block.targetType,
+    targetId: adj.targetId ?? block.targetId,
+    badgeText:
+      adj.targetTempoBpm !== null && adj.targetTempoBpm !== undefined
+        ? `Coach · ${Math.round(adj.targetTempoBpm)} BPM`
+        : "Coach Plan",
+    coachAdjusted: true,
+    coachTargetTempoBpm: adj.targetTempoBpm ?? null,
+    coachTargetSpeedPercent: adj.targetSpeedPercent ?? null,
+  };
 }
 
 /**
@@ -544,6 +661,61 @@ export function buildDailyPracticePlan(input: DailyPlanBuilderInput): {
     });
   }
 
+  // Apply AI Practice Coach recommendations directly to Today's blocks when active
+  let coachAdjustment: DailyPlanCoachAdjustment | null = null;
+  const activeCoach =
+    input.coachReview && input.coachReview.appliedToTodayPlan
+      ? input.coachReview
+      : null;
+
+  if (activeCoach && activeCoach.review.nextSessionPlan.length > 0) {
+    const appliedBlockIds: string[] = [];
+    for (const adj of activeCoach.review.nextSessionPlan) {
+      const idx = blocks.findIndex((b) => b.kind === adj.blockKind);
+      if (idx >= 0) {
+        blocks[idx] = applyCoachAdjustmentToBlock(blocks[idx]!, adj);
+        appliedBlockIds.push(blocks[idx]!.id);
+      } else if (adj.blockKind === "review") {
+        // No due review block yet — surface coach's targeted review/tempo-bump block
+        const reviewBlock: DailyPlanBlock = applyCoachAdjustmentToBlock(
+          {
+            id: "block-review",
+            order: blocks.length + 1,
+            kind: "review",
+            title: adj.title,
+            subtitle: "Coach Plan · Target Focus",
+            detail: adj.rationale,
+            durationMinutes: adj.durationMinutes,
+            href: "/drills",
+            ctaLabel: "Open Coach Drill",
+            completed: manualSet.has("block-review"),
+            completionSource: manualSet.has("block-review") ? "manual" : null,
+            targetType: adj.targetType,
+            targetId: adj.targetId,
+            tempoCue: null,
+            badgeText: "Coach Plan",
+          },
+          adj,
+        );
+        blocks.push(reviewBlock);
+        appliedBlockIds.push(reviewBlock.id);
+      }
+    }
+
+    if (appliedBlockIds.length > 0) {
+      coachAdjustment = {
+        reviewId: activeCoach.id,
+        sessionId: activeCoach.sessionId,
+        generatedAt: activeCoach.generatedAt,
+        provider: activeCoach.provider,
+        model: activeCoach.model,
+        headline: activeCoach.review.headline,
+        appliedBlockIds,
+        adjustments: activeCoach.review.nextSessionPlan,
+      };
+    }
+  }
+
   const totalPlannedMinutes = blocks.reduce((acc, b) => acc + b.durationMinutes, 0);
   const completedBlockCount = blocks.filter((b) => b.completed).length;
   const totalBlockCount = blocks.length;
@@ -552,9 +724,11 @@ export function buildDailyPracticePlan(input: DailyPlanBuilderInput): {
       ? Math.round((completedBlockCount / totalBlockCount) * 100)
       : 0;
 
-  const weakSpotSummary = topWeakSpot
-    ? `Today's warm-up targets ${topWeakSpot.label} (${topWeakSpot.score.toFixed(1)}/100) based on your latest scored takes.`
-    : "No scored takes yet — start with the Bend Intonation calibration warm-up to establish your skill baseline.";
+  const weakSpotSummary = coachAdjustment
+    ? `AI Coach Plan active: ${coachAdjustment.headline}`
+    : topWeakSpot
+      ? `Today's warm-up targets ${topWeakSpot.label} (${topWeakSpot.score.toFixed(1)}/100) based on your latest scored takes.`
+      : "No scored takes yet — start with the Bend Intonation calibration warm-up to establish your skill baseline.";
 
   // End-of-session summary
   const todaySession =
@@ -639,6 +813,7 @@ export function buildDailyPracticePlan(input: DailyPlanBuilderInput): {
       blocks,
       dueReviews,
       upcomingReviews,
+      coachAdjustment,
     },
     summary: {
       date: todayDate,
